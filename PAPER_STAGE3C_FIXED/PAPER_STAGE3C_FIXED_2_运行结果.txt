@@ -1,0 +1,579 @@
+“## 第三阶段 stage 3C 检验##########
+
+rm(list = ls())
+setwd("B:/423/数据/8_数据处理/13个物种模拟数据/")
+
+# Stage 3C 修正版：使用 base R 进行数据操作，避免 RStudio 对 data.table 方括号语句的内部报错。
+# 请通过 source("文件的完整路径",encoding="UTF-8",echo=FALSE) 一次执行，不要逐行发送到 Console。
+# source("B:/423/数据/8_数据处理/13species_paper_stage3C_fixed_v2.R",encoding="UTF-8",echo=FALSE)
+
+options(stringsAsFactors=FALSE)
+DATA_DIR <- "B:/423/数据/8_数据处理/"
+MASTER_SEED <- 20261130L
+REPLICATE <- 1L
+SCENARIO <- "match_density"
+
+#RUN_ROLLING <- FALSE
+RUN_ROLLING <- TRUE
+# 开启Stage 3C的时间分块验证
+RUN_DIAGNOSTICS <- FALSE
+RUN_C24_SENSITIVITY <- FALSE
+USE_SPECIES_PERIOD_RE <- TRUE
+N_SIM <- 150L
+N_QUAD <- 61L
+BLOCKS <- data.frame(start=c(2019L,2022L,2024L),end=c(2020L,2023L,2025L))
+set.seed(20261202L)
+need <- function(ok,msg) if(!isTRUE(ok)) stop(msg,call.=FALSE)
+need(requireNamespace("data.table",quietly=TRUE) && requireNamespace("glmmTMB",quietly=TRUE),"请先安装 data.table 和 glmmTMB 包。")
+need(N_QUAD>=21L && N_SIM>=50L,"检查 N_QUAD 与 N_SIM 设置。")
+RUN_DIR <- file.path(DATA_DIR,paste0("SIMULATED_13species_V2_",MASTER_SEED),sprintf("rep_%03d",REPLICATE),SCENARIO)
+INPUT <- file.path(RUN_DIR,"PAPER_STAGE2","04_station_recruit_common.csv")
+OUT_DIR <- file.path(RUN_DIR,if(USE_SPECIES_PERIOD_RE) "PAPER_STAGE3C_FIXED" else "PAPER_STAGE3C_FIXED_simpleRE")
+need(file.exists(INPUT) && file.exists(file.path(RUN_DIR,"ANALYSIS_DATA.rds")),"无法找到 Stage2 共同窗口数据或 ANALYSIS_DATA.rds。")
+dir.create(OUT_DIR,recursive=TRUE,showWarnings=FALSE)
+write_csv <- function(x,name) data.table::fwrite(as.data.frame(x),file.path(OUT_DIR,name),bom=TRUE,na="")
+message("读取 Stage 2 数据...")
+d <- as.data.frame(data.table::fread(INPUT,encoding="UTF-8",showProgress=FALSE))
+a <- readRDS(file.path(RUN_DIR,"ANALYSIS_DATA.rds"))
+cl <- as.data.frame(a$climate)
+rm(a)
+req <- c("species","mark","interval","interval_start","interval_end","interval_days","year_end","area_m2","first_record_count","supply_short_per_m2","supply_long_per_m2","seed_weighted_anomaly_short","log_seed_short","log_seed_long")
+need(all(req %in% names(d)) && all(c("date","water30_anomaly_z","origin") %in% names(cl)),"输入文件缺少必要字段。")
+need(nrow(d)==71669L && length(unique(d$interval))==37L && length(unique(d$species))==13L,"本次输入不是已核对的 71,669 行、37 期、13 物种共同样本。")
+need(!anyDuplicated(d[c("species","mark","interval")]),"物种×站点×调查期键存在重复。")
+need(all(is.finite(d$first_record_count) & d$first_record_count>=0 & d$first_record_count==floor(d$first_record_count)),"新增数量含无效值。")
+need(all(is.finite(d$supply_short_per_m2) & d$supply_short_per_m2>=0 & is.finite(d$supply_long_per_m2) & d$supply_long_per_m2>=0),"种子暴露含无效值。")
+need(all(is.finite(d$area_m2) & d$area_m2>0 & is.finite(d$interval_days) & d$interval_days>0),"面积或调查间隔无效。")
+positive <- d$supply_short_per_m2>0
+need(all(is.finite(d$seed_weighted_anomaly_short[positive])),"正种子供给对应的加权水分异常缺失。")
+need(all(abs(d$log_seed_short-log1p(d$supply_short_per_m2))<1e-8 & abs(d$log_seed_long-log1p(d$supply_long_per_m2))<1e-8),"Stage2 对数种子变量与原始暴露不一致。")
+parse_date <- function(x) as.Date(gsub("/","-",as.character(x)),format="%Y-%m-%d")
+d$interval_start <- parse_date(d$interval_start)
+d$interval_end <- parse_date(d$interval_end)
+cl$date <- parse_date(cl$date)
+need(!anyNA(d$interval_start) && !anyNA(d$interval_end) && !anyNA(cl$date) && !anyDuplicated(cl$date),"日期转换失败或存在重复气候日期。")
+need(all(as.integer(d$interval_end-d$interval_start)==d$interval_days),"调查起止日期与间隔天数不一致。")
+schedule <- unique(d[c("interval","interval_start","interval_end","interval_days","year_end")])
+schedule <- schedule[order(schedule$interval),names(schedule),drop=FALSE]
+need(!anyDuplicated(schedule$interval) && nrow(schedule)==37L,"同一调查期出现不一致的日历。")
+message("计算逐区间水分背景与季节项...")
+summary_cl <- do.call(rbind,lapply(seq_len(nrow(schedule)),function(i){
+  ds <- seq(schedule$interval_start[i]+1L,schedule$interval_end[i],by="day")
+  ii <- match(ds,cl$date)
+  need(!anyNA(ii) && all(cl$origin[ii]=="observed") && all(is.finite(cl$water30_anomaly_z[ii])),paste("调查区间",schedule$interval[i],"缺少有效实测水分。"))
+  theta <- 2*pi*(as.integer(format(ds,"%j"))-.5)/365.25
+  data.frame(interval=schedule$interval[i],W30_bg=mean(cl$water30_anomaly_z[ii]),season_sin=mean(sin(theta)),season_cos=mean(cos(theta)))
+}))
+# Stage 2 已存在 season_sin/season_cos，直接按 interval 匹配覆盖，避免 merge() 产生 .x/.y 后缀。
+need(!anyDuplicated(summary_cl$interval),"气候汇总表中的调查区间编号重复。")
+idx <- match(d$interval,summary_cl$interval)
+need(!anyNA(idx),"部分调查区间未匹配到气候汇总结果。")
+d$W30_bg <- summary_cl$W30_bg[idx]
+d$season_sin <- summary_cl$season_sin[idx]
+d$season_cos <- summary_cl$season_cos[idx]
+need(nrow(d)==71669L && all(c("season_sin","season_cos","W30_bg") %in% names(d)),"区间气候与季节项未成功匹配，停止建模。")
+message("区间气候及季节项匹配成功：",nrow(d),"行。")
+need(all(is.finite(d$season_sin) & is.finite(d$season_cos) & is.finite(d$W30_bg)),"存在无效季节或水分变量，停止建模。")
+d$species <- factor(d$species)
+d$mark <- factor(d$mark)
+d$period_f <- factor(d$interval)
+d$log_area_m2 <- log(d$area_m2)
+d$log_interval_relative <- log(d$interval_days/90)
+d$year_trend <- (d$year_end-2015)/5
+d$L_short <- log1p(d$supply_short_per_m2)
+d$L_long <- log1p(d$supply_long_per_m2)
+d$sp_mark <- interaction(d$species,d$mark,drop=TRUE)
+d$sp_period <- interaction(d$species,d$period_f,drop=TRUE)
+d$ordinary_interaction <- d$L_short*d$W30_bg
+d$timing_delta <- numeric(nrow(d))
+d$timing_delta[positive] <- d$L_short[positive]*(d$seed_weighted_anomaly_short[positive]-d$W30_bg[positive])
+d$matched_interaction <- d$ordinary_interaction+d$timing_delta
+need(all(is.finite(d$timing_delta) & is.finite(d$ordinary_interaction) & is.finite(d$matched_interaction)),"匹配变量出现无效值，停止建模。")
+need(all(abs(d$matched_interaction[positive]-d$L_short[positive]*d$seed_weighted_anomaly_short[positive])<1e-8),"水分匹配变量分解未通过核对。")
+write_csv(d[c("species","mark","interval","interval_start","interval_end","first_record_count","area_m2","L_short","L_long","W30_bg","season_sin","season_cos","seed_weighted_anomaly_short","ordinary_interaction","timing_delta","matched_interaction")],"00_timing_model_input.csv")
+vars <- c("L_short","L_long","W30_bg","ordinary_interaction","timing_delta","matched_interaction")
+corr <- as.data.frame(cor(d[vars]))
+corr <- cbind(variable=rownames(corr),corr)
+write_csv(corr,"01_predictor_correlations.csv")
+sample_info <- do.call(rbind,lapply(split(seq_len(nrow(d)),d$species),function(ii){
+  z <- d[ii,names(d),drop=FALSE]
+  data.frame(species=as.character(z$species[1]),rows=nrow(z),recruits=sum(z$first_record_count),positive_seed_rows=sum(z$L_short>0),zero_recruit_fraction=mean(z$first_record_count==0),n_intervals=length(unique(z$interval)),n_stations=length(unique(z$mark)),timing_sd=sd(z$timing_delta))
+}))
+write_csv(sample_info,"00_sample_summary.csv")
+message("前置处理通过：",nrow(d)," 行，",length(unique(d$interval))," 期，",sum(d$first_record_count)," 株新增。")
+terms_by_model <- c(C0="",CS="L_short",CL="L_long",CW="L_short + W30_bg",CI="L_short + W30_bg + ordinary_interaction",CT="L_short + W30_bg + ordinary_interaction + timing_delta")
+model_ids <- names(terms_by_model)
+random_groups <- c("mark","sp_mark","period_f",if(USE_SPECIES_PERIOD_RE) "sp_period")
+base_terms <- c("species*(season_sin + season_cos)","log_interval_relative","year_trend","offset(log_area_m2)",paste0("(1|",random_groups,")"))
+formula_for <- function(m){
+  rhs <- c(base_terms,if(nzchar(terms_by_model[m])) unname(terms_by_model[m]))
+  stats::as.formula(paste("first_record_count ~",paste(rhs,collapse=" + ")))
+}
+fit_one <- function(m,dat){
+  notes <- character()
+  obj <- tryCatch(withCallingHandlers(glmmTMB::glmmTMB(formula_for(m),data=as.data.frame(dat),family=glmmTMB::nbinom2(link="log"),control=glmmTMB::glmmTMBControl(optCtrl=list(iter.max=800L,eval.max=1200L))),warning=function(w){notes <<- c(notes,conditionMessage(w));invokeRestart("muffleWarning")}),error=function(e)e)
+  if(inherits(obj,"error")) return(list(model=NULL,ok=FALSE,note=conditionMessage(obj)))
+  ok <- isTRUE(as.integer(obj$fit$convergence)==0L) && isTRUE(obj$sdr$pdHess) && is.finite(as.numeric(logLik(obj))) && all(is.finite(glmmTMB::fixef(obj)$cond))
+  list(model=obj,ok=ok,note=paste(c(if(!ok) "优化器、Hessian或固定效应检查失败",notes),collapse=" | "))
+}
+message("开始拟合六个全样本负二项混合模型...")
+fits <- setNames(lapply(model_ids,function(m){message("全样本拟合：",m);fit_one(m,d)}),model_ids)
+comp <- do.call(rbind,lapply(model_ids,function(m){
+  z <- fits[[m]]
+  data.frame(model=m,converged=z$ok,AIC=if(is.null(z$model)) NA_real_ else as.numeric(AIC(z$model)),logLik=if(is.null(z$model)) NA_real_ else as.numeric(logLik(z$model)),formula=paste(deparse(formula_for(m)),collapse=" "),message=z$note)
+}))
+comp$delta_AIC <- NA_real_
+if(any(comp$converged)) comp$delta_AIC[comp$converged] <- comp$AIC[comp$converged]-min(comp$AIC[comp$converged],na.rm=TRUE)
+write_csv(comp,"02_model_comparison.csv")
+print(comp[c("model","converged","AIC","delta_AIC","message")],row.names=FALSE)
+if(!all(comp$converged)) stop("至少一个全样本模型未通过收敛检查。已保存 02_model_comparison.csv；不要解读失败模型的结果。可将 USE_SPECIES_PERIOD_RE 设为 FALSE 后统一重拟合。",call.=FALSE)
+coef_table <- do.call(rbind,lapply(model_ids,function(m){
+  cc <- summary(fits[[m]]$model)$coefficients$cond
+  data.frame(model=m,term=rownames(cc),estimate=cc[,1],std_error=cc[,2],p_Wald=cc[,4],lower_Wald=cc[,1]-1.96*cc[,2],upper_Wald=cc[,1]+1.96*cc[,2],converged=TRUE)
+}))
+write_csv(coef_table,"03_coefficients.csv")
+variance_table <- do.call(rbind,lapply(model_ids,function(m){
+  vc <- glmmTMB::VarCorr(fits[[m]]$model)$cond
+  do.call(rbind,lapply(names(vc),function(g) data.frame(model=m,group=g,variance=as.numeric(vc[[g]][1,1]),converged=TRUE)))
+}))
+write_csv(variance_table,"04_random_effect_variances.csv")
+saveRDS(fits,file.path(OUT_DIR,"MODEL_FITS.rds"),compress=TRUE)
+predict_new_period <- function(f,train,test){
+  need(all(as.character(unique(test$mark)) %in% as.character(train$mark)) && all(as.character(unique(test$sp_mark)) %in% as.character(train$sp_mark)),"验证集含新站点或新物种×站点组合。")
+  need(!any(as.character(test$period_f) %in% as.character(train$period_f)),"验证与训练的调查时期发生重叠。")
+  nd <- as.data.frame(test)
+  nd$period_f <- factor(rep(NA_character_,nrow(nd)),levels=levels(train$period_f))
+  if(USE_SPECIES_PERIOD_RE) nd$sp_period <- factor(rep(NA_character_,nrow(nd)),levels=levels(train$sp_period))
+  mu0 <- as.numeric(predict(f,newdata=nd,type="response",re.form=NULL,allow.new.levels=TRUE,na.action=na.pass))
+  need(length(mu0)==nrow(test) && all(is.finite(mu0) & mu0>=0),"新调查时期的条件预测均值无效。")
+  vc <- glmmTMB::VarCorr(f)$cond
+  groups <- intersect(c("period_f","sp_period"),names(vc))
+  v <- sum(vapply(vc[groups],function(x) as.numeric(x[1,1]),numeric(1)))
+  size <- as.numeric(sigma(f))[1L]
+  need(is.finite(v) && v>=0 && is.finite(size) && size>0,"随机效应方差或负二项离散参数无效。")
+  mu <- mu0*exp(v/2)
+  multipliers <- exp(sqrt(v)*qnorm((seq_len(N_QUAD)-.5)/N_QUAD))
+  logp <- vapply(multipliers,function(mm) dnbinom(test$first_record_count,size=size,mu=pmax(mu0*mm,1e-12),log=TRUE),numeric(nrow(test)))
+  maxima <- apply(logp,1,max)
+  loss <- -(maxima+log(rowMeans(exp(sweep(logp,1,maxima,FUN="-")))))
+  need(all(is.finite(mu) & is.finite(loss)),"边际预测均值或对数损失无效。")
+  list(mu=mu,loss=loss,unseen_time_variance=v,nb_size=size)
+}
+score_rows <- function(x){
+  data.frame(rows=nrow(x),observed_total=sum(x$first_record_count),predicted_total=sum(x$predicted),MAE=mean(abs(x$first_record_count-x$predicted)),RMSE=sqrt(mean((x$first_record_count-x$predicted)^2)),mean_nb_logloss=mean(x$logloss))
+}
+cv <- NULL
+if(RUN_ROLLING){
+  message("开始顺序时间块验证...")
+  cv_list <- list(); predicted_list <- list(); ix <- 0L
+  for(i in seq_len(nrow(BLOCKS))){
+    from <- BLOCKS$start[i]; to <- BLOCKS$end[i]
+    train <- d[d$year_end<from,names(d),drop=FALSE]
+    test <- d[d$year_end>=from & d$year_end<=to,names(d),drop=FALSE]
+    need(nrow(train)>0 && nrow(test)>0 && length(unique(train$interval))>=8L,"训练或验证调查区间不足。")
+    need(max(train$interval_end)<=min(test$interval_start),"训练和验证响应区间时间重叠。")
+    for(m in model_ids){
+      ix <- ix+1L
+      message("时间块 ",from,"-",to,"：",m)
+      res <- fit_one(m,train)
+      pred <- if(res$ok) tryCatch(predict_new_period(res$model,train,test),error=function(e)e) else NULL
+      ok <- res$ok && !is.null(pred) && !inherits(pred,"error")
+      note <- paste(c(res$note,if(inherits(pred,"error")) conditionMessage(pred)),collapse=" | ")
+      if(ok){
+        temp <- test[c("species","mark","interval","year_end","first_record_count")]
+        temp$model <- m; temp$test_from <- from; temp$test_to <- to
+        temp$predicted <- pred$mu; temp$logloss <- pred$loss
+        ss <- score_rows(temp)
+        predicted_list[[ix]] <- temp
+      } else ss <- data.frame(rows=nrow(test),observed_total=sum(test$first_record_count),predicted_total=NA_real_,MAE=NA_real_,RMSE=NA_real_,mean_nb_logloss=NA_real_)
+      cv_list[[ix]] <- cbind(data.frame(model=m,test_from=from,test_to=to,converged=res$ok,prediction_ok=ok,n_train_intervals=length(unique(train$interval)),n_test_intervals=length(unique(test$interval)),new_time_variance=if(ok) pred$unseen_time_variance else NA_real_,message=note),ss)
+      rm(res,pred)
+      invisible(gc(FALSE))
+    }
+  }
+  cv <- do.call(rbind,cv_list)
+  cv$bias_percent <- ifelse(cv$observed_total>0,100*(cv$predicted_total/cv$observed_total-1),NA_real_)
+  write_csv(cv,"05_rolling_validation.csv")
+  if(length(predicted_list)){
+    pp <- do.call(rbind,predicted_list)
+    pp$one <- 1L
+    pp$abs_err <- abs(pp$first_record_count-pp$predicted)
+    pp$sq_err <- (pp$first_record_count-pp$predicted)^2
+    summarize_groups <- function(bycols){
+      form <- stats::reformulate(bycols,response="cbind(one,first_record_count,predicted,logloss,abs_err,sq_err)")
+      out <- stats::aggregate(form,data=pp,FUN=sum)
+      out$rows <- out$one
+      out$observed_total <- out$first_record_count
+      out$predicted_total <- out$predicted
+      out$mean_nb_logloss <- out$logloss/out$one
+      out$MAE <- out$abs_err/out$one
+      out$RMSE <- sqrt(out$sq_err/out$one)
+      out[c(bycols,"rows","observed_total","predicted_total","mean_nb_logloss","MAE","RMSE")]
+    }
+    write_csv(summarize_groups(c("model","test_from","test_to","species")),"06_species_validation.csv")
+    write_csv(summarize_groups(c("model","test_from","test_to","interval")),"07_interval_validation.csv")
+    write_csv(summarize_groups("model"),"09_pooled_validation.csv")
+    ci <- pp[pp$model=="CI",c("species","mark","interval","test_from","test_to","logloss"),drop=FALSE]
+    ct <- pp[pp$model=="CT",c("species","mark","interval","test_from","test_to","logloss"),drop=FALSE]
+    names(ci)[names(ci)=="logloss"] <- "loss_CI"
+    names(ct)[names(ct)=="logloss"] <- "loss_CT"
+    paired <- merge(ci,ct,by=c("species","mark","interval","test_from","test_to"),all=FALSE)
+    if(nrow(paired)){
+      paired$one <- 1L; paired$diff <- paired$loss_CT-paired$loss_CI
+      ag <- stats::aggregate(cbind(one,diff)~test_from+test_to+interval,data=paired,FUN=sum)
+      ag$rows <- ag$one; ag$mean_loss_CT_minus_CI <- ag$diff/ag$one
+      write_csv(ag[c("test_from","test_to","interval","rows","mean_loss_CT_minus_CI")],"08_timing_paired_interval_loss.csv")
+    }
+  }
+}
+if(RUN_DIAGNOSTICS){
+  if(!requireNamespace("DHARMa",quietly=TRUE)) warning("尚未安装 DHARMa，跳过残差诊断。",call.=FALSE) else {
+    diag_list <- list()
+    for(m in c("CI","CT")){
+      message("DHARMa 诊断：",m)
+      diag_list[[m]] <- tryCatch({
+        set.seed(20261202L)
+        rr <- DHARMa::simulateResiduals(fittedModel=fits[[m]]$model,n=N_SIM,plot=FALSE)
+        checks <- list(uniformity=DHARMa::testUniformity(rr),dispersion=DHARMa::testDispersion(rr),zero_inflation=DHARMa::testZeroInflation(rr))
+        out <- do.call(rbind,lapply(names(checks),function(nm) data.frame(model=m,test=nm,statistic=as.numeric(checks[[nm]]$statistic[1]),p_value=checks[[nm]]$p.value,message="")))
+        gr <- DHARMa::recalculateResiduals(rr,group=factor(d$interval,levels=schedule$interval))
+        dw <- tryCatch(DHARMa::testTemporalAutocorrelation(gr,time=as.numeric(schedule$interval_end),plot=FALSE),error=function(e)e)
+        if(inherits(dw,"error")) out <- rbind(out,data.frame(model=m,test="ordered_interval_DW",statistic=NA_real_,p_value=NA_real_,message=conditionMessage(dw))) else out <- rbind(out,data.frame(model=m,test="ordered_interval_DW",statistic=as.numeric(dw$statistic[1]),p_value=dw$p.value,message=""))
+        write_csv(data.frame(model=m,interval=schedule$interval,interval_end=schedule$interval_end,grouped_scaled_residual=as.numeric(residuals(gr))),paste0("10_",m,"_interval_residuals.csv"))
+        out
+      },error=function(e) data.frame(model=m,test="diagnostics_failed",statistic=NA_real_,p_value=NA_real_,message=conditionMessage(e)))
+    }
+    write_csv(do.call(rbind,diag_list),"10_DHARMa_tests.csv")
+  }
+}
+if(RUN_C24_SENSITIVITY){
+  message("开展排除 C24 站点的敏感性分析...")
+  z <- fit_one("CT",d[as.character(d$mark)!="C24",names(d),drop=FALSE])
+  tt <- c("L_short","W30_bg","ordinary_interaction","timing_delta")
+  b <- glmmTMB::fixef(fits$CT$model)$cond
+  b2 <- if(is.null(z$model)) setNames(rep(NA_real_,length(tt)),tt) else glmmTMB::fixef(z$model)$cond
+  write_csv(data.frame(term=tt,full=unname(b[tt]),without_C24=unname(b2[tt]),converged=z$ok,message=z$note),"11_C24_sensitivity.csv")
+}
+notes <- c("本版不使用 data.table 的 [, := ] 和 .() 语法；通过 source() 运行可以绕过特定 RStudio 版本的控制台解析异常。","所有变量在建模前一次性计算并核验；前置步骤失败立即停止，不会输出无效的全套模型结果。","timing_delta=log(1+短时滞供给)×(供给加权30日水分异常-区间30日水分异常均值)，零供给时记0。","C0、CS、CL、CW、CI、CT保持共同样本和同一种随机效应结构；不要针对各模型分别调整随机效应。","时间验证保留已知站点效应，对新时期与物种×时期的零均值随机项按正态分布进行逐行边际化；不是联合时间块预测似然。","使用2022年等时间分块期间的实测种子与气候预测其新增幼苗；并非提前预测未来的种子雨或气候。","所有效应区间均为模型名义区间；进一步研究需要处理时间相关、物种差异和重复模拟的不确定性。","如果多个模型不收敛，统一将 USE_SPECIES_PERIOD_RE=FALSE 重新拟合，并在输出中明确记录结构。","此版本的输出写入 PAPER_STAGE3C_FIXED 文件夹，不与此前失败的 PAPER_STAGE3C 结果混淆。")
+writeLines(enc2utf8(notes),file.path(OUT_DIR,"README_STAGE3C_FIXED.txt"),useBytes=TRUE)
+writeLines(capture.output(sessionInfo()),file.path(OUT_DIR,"SESSION_INFO.txt"),useBytes=TRUE)
+cat("阶段3C修正版完成。数据行数:",nrow(d),"调查区间:",length(unique(d$interval)),"新增幼苗:",sum(d$first_record_count),"\n")
+if(!is.null(cv)) print(cv[c("test_from","test_to","model","converged","prediction_ok","mean_nb_logloss","bias_percent")],row.names=FALSE)
+cat("输出目录:",normalizePath(OUT_DIR,winslash="/",mustWork=TRUE),"\n")
+”。
+
+
+现在，我运行了以上R代码，并得到以下结果。
+“
+> cat("阶段3C修正版完成。数据行数:",nrow(d),"调查区间:",length(unique(d$interval)),"新增幼苗:",sum(d$first_record_count),"\n")
+阶段3C修正版完成。数据行数: 71669 调查区间: 37 新增幼苗: 5317 
+> if(!is.null(cv)) print(cv[c("test_from","test_to","model","converged","prediction_ok","mean_nb_logloss","bias_percent")],row.names=FALSE)
+ test_from test_to model converged prediction_ok mean_nb_logloss bias_percent
+      2019    2020    C0      TRUE          TRUE       0.2563424  -15.1104696
+      2019    2020    CS      TRUE          TRUE       0.2407110   -5.4616853
+      2019    2020    CL      TRUE          TRUE       0.2469657   31.4252418
+      2019    2020    CW      TRUE          TRUE       0.2400320  -19.3996934
+      2019    2020    CI      TRUE          TRUE       0.2404773  -14.8554427
+      2019    2020    CT      TRUE          TRUE       0.2406940  -13.2979938
+      2022    2023    C0      TRUE          TRUE       0.2375208    3.0230545
+      2022    2023    CS      TRUE          TRUE       0.2214345    0.5471833
+      2022    2023    CL      TRUE          TRUE       0.2255124    7.8088681
+      2022    2023    CW      TRUE          TRUE       0.2192311    4.4890652
+      2022    2023    CI      TRUE          TRUE       0.2191724    6.0218058
+      2022    2023    CT      TRUE          TRUE       0.2192128    5.7510035
+      2024    2025    C0     FALSE         FALSE              NA           NA
+      2024    2025    CS      TRUE          TRUE       0.2732040  -30.6877077
+      2024    2025    CL      TRUE          TRUE       0.2675973  -26.7706921
+      2024    2025    CW      TRUE          TRUE       0.2691602  -22.5739799
+      2024    2025    CI      TRUE          TRUE       0.2691297  -22.1384732
+      2024    2025    CT      TRUE          TRUE       0.2690860  -21.6363372
+> cat("输出目录:",normalizePath(OUT_DIR,winslash="/",mustWork=TRUE),"\n")
+输出目录: B:/423/数据/8_数据处理/SIMULATED_13species_V2_20261130/rep_001/match_density/PAPER_STAGE3C_FIXED 
+”；
+
+01_model_comparison.csv：
+“
+variable	L_short	L_long	W30_bg	ordinary_interaction	timing_delta	matched_interaction
+L_short	1	0.811469447	-0.141950011	-0.264402186	-0.001391282	-0.250383137
+L_long	0.811469447	1	-0.168897612	-0.258896068	0.013876225	-0.240081854
+W30_bg	-0.141950011	-0.168897612	1	0.572376467	0.000698416	0.541255807
+ordinary_interaction	-0.264402186	-0.258896068	0.572376467	1	-0.007744928	0.94263619
+timing_delta	-0.001391282	0.013876225	0.000698416	-0.007744928	1	0.326511168
+matched_interaction	-0.250383137	-0.240081854	0.541255807	0.94263619	0.326511168	1
+”；
+
+02_fixed_effects.csv：
+“
+model	converged	AIC	logLik	formula	message	delta_AIC
+C0	TRUE	29391.34376	-14649.67188	first_record_count ~ species * (season_sin + season_cos) + log_interval_relative +      year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) +      (1 | period_f) + (1 | sp_period)		788.3851011
+CS	TRUE	28953.36985	-14429.68492	first_record_count ~ species * (season_sin + season_cos) + log_interval_relative +      year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) +      (1 | period_f) + (1 | sp_period) + L_short		350.4111913
+CL	TRUE	28602.95866	-14254.47933	first_record_count ~ species * (season_sin + season_cos) + log_interval_relative +      year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) +      (1 | period_f) + (1 | sp_period) + L_long		0
+CW	TRUE	28932.21858	-14418.10929	first_record_count ~ species * (season_sin + season_cos) + log_interval_relative +      year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) +      (1 | period_f) + (1 | sp_period) + L_short + W30_bg		329.2599278
+CI	TRUE	28934.17766	-14418.08883	first_record_count ~ species * (season_sin + season_cos) + log_interval_relative +      year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) +      (1 | period_f) + (1 | sp_period) + L_short + W30_bg + ordinary_interaction		331.2190077
+CT	TRUE	28936.12548	-14418.06274	first_record_count ~ species * (season_sin + season_cos) + log_interval_relative +      year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) +      (1 | period_f) + (1 | sp_period) + L_short + W30_bg + ordinary_interaction +      timing_delta		333.1668211
+”；
+
+03_chronological_holdout.csv：
+“
+model	term	estimate	std_error	p_Wald	lower_Wald	upper_Wald	converged
+C0	(Intercept)	-3.041128859	0.16980586	9.95E-72	-3.373948345	-2.708309373	TRUE
+C0	speciesALPIJA	-4.355070661	0.315169566	1.98E-43	-4.97280301	-3.737338313	TRUE
+C0	speciesAPORYU	-3.349363363	0.28077783	8.37E-33	-3.89968791	-2.799038816	TRUE
+C0	speciesBLASCO	-1.987340374	0.242180782	2.29E-16	-2.462014708	-1.51266604	TRUE
+C0	speciesCALASA	-1.076683259	0.232573345	3.67E-06	-1.532527016	-0.620839501	TRUE
+C0	speciesCASTCH	-7.39099771	1.687506367	1.19E-05	-10.69851019	-4.08348523	TRUE
+C0	speciesCRYPCH	-3.876130995	0.296059317	3.64E-39	-4.456407256	-3.295854734	TRUE
+C0	speciesCRYPCO	-0.955548386	0.231798115	3.75E-05	-1.409872692	-0.50122408	TRUE
+C0	speciesMACHCI	-2.393725384	0.254819776	5.79E-21	-2.893172144	-1.894278624	TRUE
+C0	speciesMEMELI	-2.11018874	0.242755105	3.54E-18	-2.585988747	-1.634388734	TRUE
+C0	speciesORMOGL	-2.128845053	0.242946378	1.91E-18	-2.605019955	-1.652670152	TRUE
+C0	speciesSYZYAC	-2.008599039	0.241835467	9.93E-17	-2.482596555	-1.534601524	TRUE
+C0	speciesSYZYRE	-2.227857071	0.243572229	5.88E-20	-2.705258639	-1.750455502	TRUE
+C0	season_sin	1.13393935	0.27335527	3.35E-05	0.598163021	1.669715679	TRUE
+C0	season_cos	0.05830341	0.249753053	0.815416469	-0.431212575	0.547819395	TRUE
+C0	log_interval_relative	0.581023657	0.182405021	0.001445795	0.223509816	0.938537499	TRUE
+C0	year_trend	0.054420879	0.061757777	0.378210235	-0.066624365	0.175466122	TRUE
+C0	speciesALPIJA:season_sin	-1.391717561	0.562738586	0.013394082	-2.494685189	-0.288749932	TRUE
+C0	speciesAPORYU:season_sin	-2.237849412	0.45619532	9.32E-07	-3.13199224	-1.343706584	TRUE
+C0	speciesBLASCO:season_sin	-0.241416382	0.417661687	0.563251306	-1.060033289	0.577200525	TRUE
+C0	speciesCALASA:season_sin	-2.043777159	0.395099741	2.31E-07	-2.818172652	-1.269381666	TRUE
+C0	speciesCASTCH:season_sin	-1.950006128	0.97102135	0.044621928	-3.853207974	-0.046804283	TRUE
+C0	speciesCRYPCH:season_sin	-1.163468341	0.508427494	0.022116199	-2.15998623	-0.166950452	TRUE
+C0	speciesCRYPCO:season_sin	-0.822838801	0.392657161	0.036120752	-1.592446837	-0.053230765	TRUE
+C0	speciesMACHCI:season_sin	-0.443017572	0.418398319	0.289671895	-1.263078278	0.377043133	TRUE
+C0	speciesMEMELI:season_sin	-0.414297874	0.412921526	0.315700124	-1.223624065	0.395028316	TRUE
+C0	speciesORMOGL:season_sin	-2.062678529	0.412900038	5.87E-07	-2.871962602	-1.253394455	TRUE
+C0	speciesSYZYAC:season_sin	-0.490771075	0.40514628	0.225764008	-1.284857784	0.303315633	TRUE
+C0	speciesSYZYRE:season_sin	-1.43999676	0.413179883	0.000491848	-2.249829331	-0.630164189	TRUE
+C0	speciesALPIJA:season_cos	0.346312002	0.51457469	0.50094329	-0.662254391	1.354878396	TRUE
+C0	speciesAPORYU:season_cos	-1.346340293	0.439782022	0.002203186	-2.208313056	-0.484367531	TRUE
+C0	speciesBLASCO:season_cos	0.042683239	0.371784647	0.908598613	-0.686014668	0.771381147	TRUE
+C0	speciesCALASA:season_cos	-0.321916802	0.363015685	0.375194757	-1.033427545	0.38959394	TRUE
+C0	speciesCASTCH:season_cos	6.018883823	2.682265021	0.024835253	0.761644382	11.27612326	TRUE
+C0	speciesCRYPCH:season_cos	-0.959423283	0.466985143	0.039926846	-1.874714163	-0.044132402	TRUE
+C0	speciesCRYPCO:season_cos	-0.519213616	0.358872475	0.147955351	-1.222603667	0.184176434	TRUE
+C0	speciesMACHCI:season_cos	-1.85250907	0.400196734	3.67E-06	-2.636894669	-1.068123471	TRUE
+C0	speciesMEMELI:season_cos	-0.258710771	0.373866833	0.488945858	-0.991489763	0.474068221	TRUE
+C0	speciesORMOGL:season_cos	-0.041342425	0.377747703	0.912849905	-0.781727924	0.699043073	TRUE
+C0	speciesSYZYAC:season_cos	-0.873216391	0.370847206	0.018540022	-1.600076914	-0.146355867	TRUE
+C0	speciesSYZYRE:season_cos	-0.14428022	0.376854411	0.701828018	-0.882914865	0.594354425	TRUE
+CS	(Intercept)	-3.814203398	0.132536031	3.97E-182	-4.073974018	-3.554432777	TRUE
+CS	speciesALPIJA	-3.130583738	0.268857066	2.46E-31	-3.657543587	-2.603623888	TRUE
+CS	speciesAPORYU	-2.443557699	0.221121463	2.17E-28	-2.876955767	-2.010159632	TRUE
+CS	speciesBLASCO	-1.288921267	0.179653634	7.26E-13	-1.641042389	-0.936800146	TRUE
+CS	speciesCALASA	-0.384957941	0.169791255	0.023375419	-0.7177488	-0.052167081	TRUE
+CS	speciesCASTCH	-6.953957118	1.594816299	1.30E-05	-10.07979706	-3.828117172	TRUE
+CS	speciesCRYPCH	-3.082031924	0.242941578	7.04E-37	-3.558197416	-2.605866431	TRUE
+CS	speciesCRYPCO	-0.085293943	0.170249651	0.616375805	-0.418983259	0.248395374	TRUE
+CS	speciesMACHCI	-1.412051489	0.19484767	4.26E-13	-1.793952923	-1.030150055	TRUE
+CS	speciesMEMELI	-1.468436426	0.179890733	3.27E-16	-1.821022262	-1.11585059	TRUE
+CS	speciesORMOGL	-1.254277435	0.181435569	4.74E-12	-1.609891149	-0.89866372	TRUE
+CS	speciesSYZYAC	-1.17183057	0.179714889	7.01E-11	-1.524071752	-0.819589388	TRUE
+CS	speciesSYZYRE	-1.385804743	0.182160687	2.79E-14	-1.74283969	-1.028769796	TRUE
+CS	season_sin	0.645934621	0.205853874	0.001702031	0.242461028	1.049408214	TRUE
+CS	season_cos	-0.102017361	0.186544225	0.584460976	-0.467644042	0.263609321	TRUE
+CS	log_interval_relative	0.337947237	0.176996895	0.056218255	-0.008966676	0.684861151	TRUE
+CS	year_trend	-0.017803831	0.05994203	0.766453155	-0.135290209	0.099682547	TRUE
+CS	L_short	0.55464552	0.026263957	5.42E-99	0.503168163	0.606122876	TRUE
+CS	speciesALPIJA:season_sin	-0.914303554	0.480353493	0.056988719	-1.8557964	0.027189291	TRUE
+CS	speciesAPORYU:season_sin	-1.408239044	0.357797486	8.29E-05	-2.109522117	-0.706955972	TRUE
+CS	speciesBLASCO:season_sin	-0.013941377	0.313790991	0.964562556	-0.628971719	0.601088966	TRUE
+CS	speciesCALASA:season_sin	-1.357108905	0.290964512	3.10E-06	-1.927399349	-0.786818461	TRUE
+CS	speciesCASTCH:season_sin	-1.40473992	0.891426573	0.115064163	-3.151936003	0.342456163	TRUE
+CS	speciesCRYPCH:season_sin	-0.698783972	0.421933578	0.097692081	-1.525773785	0.128205841	TRUE
+CS	speciesCRYPCO:season_sin	-0.377440453	0.286518145	0.187726273	-0.939016016	0.184135111	TRUE
+CS	speciesMACHCI:season_sin	-0.122099766	0.312224771	0.695750172	-0.734060316	0.489860785	TRUE
+CS	speciesMEMELI:season_sin	-0.029316326	0.311162205	0.924937912	-0.639194248	0.580561595	TRUE
+CS	speciesORMOGL:season_sin	-1.318667045	0.311680248	2.33E-05	-1.929560332	-0.707773758	TRUE
+CS	speciesSYZYAC:season_sin	-0.249535079	0.300464314	0.406257151	-0.838445134	0.339374975	TRUE
+CS	speciesSYZYRE:season_sin	-0.854297056	0.311435424	0.006086301	-1.464710487	-0.243883624	TRUE
+CS	speciesALPIJA:season_cos	0.525475292	0.441129171	0.233573101	-0.339137882	1.390088467	TRUE
+CS	speciesAPORYU:season_cos	-0.900110402	0.347957175	0.009685986	-1.582106466	-0.218114339	TRUE
+CS	speciesBLASCO:season_cos	0.092454421	0.275548144	0.737225996	-0.447619942	0.632528784	TRUE
+CS	speciesCALASA:season_cos	-0.148080624	0.265967666	0.57769022	-0.66937725	0.373216002	TRUE
+CS	speciesCASTCH:season_cos	5.511860279	2.515088783	0.028414388	0.582286264	10.44143429	TRUE
+CS	speciesCRYPCH:season_cos	-0.68773357	0.391252619	0.078786019	-1.454588702	0.079121563	TRUE
+CS	speciesCRYPCO:season_cos	-0.323973264	0.260678069	0.213937924	-0.834902279	0.186955752	TRUE
+CS	speciesMACHCI:season_cos	-1.339327657	0.306394141	1.24E-05	-1.939860174	-0.738795141	TRUE
+CS	speciesMEMELI:season_cos	-0.108762088	0.280080238	0.697775723	-0.657719355	0.440195178	TRUE
+CS	speciesORMOGL:season_cos	0.018110736	0.283317206	0.949030835	-0.537190988	0.57341246	TRUE
+CS	speciesSYZYAC:season_cos	-0.575802143	0.275305836	0.036483271	-1.115401583	-0.036202704	TRUE
+CS	speciesSYZYRE:season_cos	-0.063173016	0.282941799	0.823323723	-0.617738941	0.491392909	TRUE
+CL	(Intercept)	-4.662229726	0.134346977	7.12E-264	-4.9255498	-4.398909652	TRUE
+CL	speciesALPIJA	-2.107237856	0.267452757	3.30E-15	-2.63144526	-1.583030453	TRUE
+CL	speciesAPORYU	-1.953659856	0.215184745	1.10E-19	-2.375421956	-1.531897756	TRUE
+CL	speciesBLASCO	-0.7547682	0.175689565	1.74E-05	-1.099119747	-0.410416653	TRUE
+CL	speciesCALASA	0.292198285	0.166989065	0.080151983	-0.035100281	0.619496852	TRUE
+CL	speciesCASTCH	-6.694122884	1.524997627	1.14E-05	-9.683118233	-3.705127535	TRUE
+CL	speciesCRYPCH	-2.608973467	0.240179725	1.74E-27	-3.079725729	-2.138221205	TRUE
+CL	speciesCRYPCO	0.716710618	0.167526285	1.88E-05	0.388359099	1.045062136	TRUE
+CL	speciesMACHCI	-0.678023993	0.190949622	0.000384062	-1.052285252	-0.303762734	TRUE
+CL	speciesMEMELI	-1.008924157	0.175167185	8.42E-09	-1.35225184	-0.665596475	TRUE
+CL	speciesORMOGL	-0.590163998	0.176775917	0.000842361	-0.936644795	-0.2436832	TRUE
+CL	speciesSYZYAC	-0.589855629	0.174815747	0.000740424	-0.932494493	-0.247216765	TRUE
+CL	speciesSYZYRE	-0.688238912	0.178081616	0.000111208	-1.03727888	-0.339198945	TRUE
+CL	season_sin	1.077277392	0.207584934	2.11E-07	0.67041092	1.484143863	TRUE
+CL	season_cos	0.057347979	0.189203689	0.761812279	-0.31349125	0.428187209	TRUE
+CL	log_interval_relative	0.09589162	0.182599572	0.599480997	-0.262003542	0.453786781	TRUE
+CL	year_trend	-0.077477542	0.061778486	0.209798935	-0.198563375	0.04360829	TRUE
+CL	L_long	1.015181716	0.030303788	4.79E-246	0.955786291	1.07457714	TRUE
+CL	speciesALPIJA:season_sin	-1.363879169	0.475282991	0.004109719	-2.295433832	-0.432324506	TRUE
+CL	speciesAPORYU:season_sin	-1.985115128	0.356051115	2.47E-08	-2.682975313	-1.287254943	TRUE
+CL	speciesBLASCO:season_sin	-0.226602339	0.317138751	0.474904996	-0.848194291	0.394989614	TRUE
+CL	speciesCALASA:season_sin	-1.904983673	0.291634803	6.49E-11	-2.476587886	-1.33337946	TRUE
+CL	speciesCASTCH:season_sin	-1.635733594	0.894533416	0.067461264	-3.38901909	0.117551902	TRUE
+CL	speciesCRYPCH:season_sin	-1.162180841	0.424735	0.006214393	-1.99466144	-0.329700242	TRUE
+CL	speciesCRYPCO:season_sin	-0.775842483	0.288499151	0.007161563	-1.341300819	-0.210384148	TRUE
+CL	speciesMACHCI:season_sin	-0.394301525	0.314830496	0.21041511	-1.011369297	0.222766247	TRUE
+CL	speciesMEMELI:season_sin	-0.355222363	0.31458862	0.258828363	-0.971816058	0.261371331	TRUE
+CL	speciesORMOGL:season_sin	-1.937873131	0.311904357	5.20E-10	-2.549205671	-1.32654059	TRUE
+CL	speciesSYZYAC:season_sin	-0.457577014	0.303749346	0.13195692	-1.052925732	0.137771704	TRUE
+CL	speciesSYZYRE:season_sin	-1.346990871	0.312816203	1.66E-05	-1.960110629	-0.733871113	TRUE
+CL	speciesALPIJA:season_cos	0.385892599	0.439823021	0.380279436	-0.476160521	1.24794572	TRUE
+CL	speciesAPORYU:season_cos	-1.264147203	0.347433201	0.000274195	-1.945116278	-0.583178129	TRUE
+CL	speciesBLASCO:season_cos	0.096492861	0.278520377	0.729005966	-0.449407078	0.642392801	TRUE
+CL	speciesCALASA:season_cos	-0.355244759	0.268292585	0.185471634	-0.881098226	0.170608708	TRUE
+CL	speciesCASTCH:season_cos	5.278409186	2.399163427	0.027799513	0.576048869	9.980769503	TRUE
+CL	speciesCRYPCH:season_cos	-0.886309237	0.392622158	0.023982459	-1.655848666	-0.116769808	TRUE
+CL	speciesCRYPCO:season_cos	-0.468760017	0.263169208	0.074877908	-0.984571664	0.047051631	TRUE
+CL	speciesMACHCI:season_cos	-1.611955759	0.307422945	1.58E-07	-2.214504731	-1.009406786	TRUE
+CL	speciesMEMELI:season_cos	-0.291881318	0.282623005	0.301716916	-0.845822407	0.262059771	TRUE
+CL	speciesORMOGL:season_cos	-0.12738745	0.286595353	0.656691684	-0.689114342	0.434339443	TRUE
+CL	speciesSYZYAC:season_cos	-0.771457194	0.278329119	0.005575679	-1.316982267	-0.225932121	TRUE
+CL	speciesSYZYRE:season_cos	-0.172310566	0.286017916	0.546876795	-0.732905682	0.38828455	TRUE
+CW	(Intercept)	-3.95168905	0.127797311	6.13E-210	-4.20217178	-3.70120632	TRUE
+CW	speciesALPIJA	-3.113826512	0.268084263	3.45E-31	-3.639271668	-2.588381357	TRUE
+CW	speciesAPORYU	-2.431766958	0.219506752	1.60E-28	-2.862000191	-2.001533724	TRUE
+CW	speciesBLASCO	-1.288491375	0.179041303	6.17E-13	-1.639412329	-0.93757042	TRUE
+CW	speciesCALASA	-0.371496116	0.168938789	0.027878041	-0.702616143	-0.040376088	TRUE
+CW	speciesCASTCH	-6.736938348	1.488100725	5.98E-06	-9.653615769	-3.820260927	TRUE
+CW	speciesCRYPCH	-3.084457147	0.242700006	5.28E-37	-3.560149159	-2.608765136	TRUE
+CW	speciesCRYPCO	-0.07249421	0.169442543	0.668767989	-0.404601595	0.259613175	TRUE
+CW	speciesMACHCI	-1.390941744	0.193325566	6.25E-13	-1.769859854	-1.012023634	TRUE
+CW	speciesMEMELI	-1.464056499	0.179252279	3.15E-16	-1.815390967	-1.112722032	TRUE
+CW	speciesORMOGL	-1.241834226	0.180652345	6.24E-12	-1.595912823	-0.88775563	TRUE
+CW	speciesSYZYAC	-1.166442366	0.179016019	7.23E-11	-1.517313763	-0.815570968	TRUE
+CW	speciesSYZYRE	-1.370904513	0.181314632	4.00E-14	-1.726281191	-1.015527835	TRUE
+CW	season_sin	0.627963458	0.197182617	0.001449144	0.241485528	1.014441388	TRUE
+CW	season_cos	-0.239975569	0.180112839	0.182741142	-0.592996734	0.113045596	TRUE
+CW	log_interval_relative	0.576640044	0.142400321	5.13E-05	0.297535414	0.855744673	TRUE
+CW	year_trend	0.120387661	0.053424349	0.024232487	0.015675936	0.225099386	TRUE
+CW	L_short	0.558280134	0.026212559	1.18E-100	0.506903518	0.609656749	TRUE
+CW	W30_bg	0.439175743	0.081686614	7.60E-08	0.27906998	0.599281507	TRUE
+CW	speciesALPIJA:season_sin	-0.950057218	0.485901379	0.050553923	-1.902423921	0.002309485	TRUE
+CW	speciesAPORYU:season_sin	-1.397118154	0.35758842	9.34E-05	-2.097991456	-0.696244852	TRUE
+CW	speciesBLASCO:season_sin	0.007232068	0.313147302	0.98157467	-0.606536645	0.621000781	TRUE
+CW	speciesCALASA:season_sin	-1.358945697	0.289620125	2.70E-06	-1.926601142	-0.791290252	TRUE
+CW	speciesCASTCH:season_sin	-1.572272918	0.881597484	0.074515315	-3.300203987	0.15565815	TRUE
+CW	speciesCRYPCH:season_sin	-0.677025432	0.426561963	0.112474635	-1.51308688	0.159036016	TRUE
+CW	speciesCRYPCO:season_sin	-0.371872304	0.284950649	0.191878858	-0.930375576	0.186630968	TRUE
+CW	speciesMACHCI:season_sin	-0.087797588	0.310820998	0.777583194	-0.697006744	0.521411568	TRUE
+CW	speciesMEMELI:season_sin	-0.015481643	0.310289055	0.96020665	-0.623648191	0.592684905	TRUE
+CW	speciesORMOGL:season_sin	-1.343520573	0.310921006	1.55E-05	-1.952925744	-0.734115402	TRUE
+CW	speciesSYZYAC:season_sin	-0.231111444	0.299169178	0.439811906	-0.817483033	0.355260144	TRUE
+CW	speciesSYZYRE:season_sin	-0.857656359	0.310197517	0.005694518	-1.465643492	-0.249669226	TRUE
+CW	speciesALPIJA:season_cos	0.544748757	0.43583613	0.211338444	-0.309490057	1.398987571	TRUE
+CW	speciesAPORYU:season_cos	-0.844534589	0.34321123	0.013867221	-1.5172286	-0.171840579	TRUE
+CW	speciesBLASCO:season_cos	0.081395364	0.273646189	0.766124914	-0.454951166	0.617741894	TRUE
+CW	speciesCALASA:season_cos	-0.125959567	0.263840617	0.633071764	-0.643087176	0.391168041	TRUE
+CW	speciesCASTCH:season_cos	5.149860212	2.345549526	0.028121451	0.552583141	9.747137283	TRUE
+CW	speciesCRYPCH:season_cos	-0.663138998	0.387625783	0.087123371	-1.422885532	0.096607537	TRUE
+CW	speciesCRYPCO:season_cos	-0.318488566	0.258771989	0.218409238	-0.825681664	0.188704532	TRUE
+CW	speciesMACHCI:season_cos	-1.286645994	0.302711545	2.13E-05	-1.879960623	-0.693331365	TRUE
+CW	speciesMEMELI:season_cos	-0.117406041	0.278123681	0.672925692	-0.662528457	0.427716374	TRUE
+CW	speciesORMOGL:season_cos	0.041984507	0.280850938	0.881166717	-0.508483331	0.592452346	TRUE
+CW	speciesSYZYAC:season_cos	-0.564158964	0.273347027	0.039027881	-1.099919137	-0.028398791	TRUE
+CW	speciesSYZYRE:season_cos	-0.054883201	0.280420047	0.844831035	-0.604506493	0.494740092	TRUE
+CI	(Intercept)	-3.951691914	0.127834081	8.07E-210	-4.202246713	-3.701137116	TRUE
+CI	speciesALPIJA	-3.114256746	0.268121325	3.45E-31	-3.639774542	-2.58873895	TRUE
+CI	speciesAPORYU	-2.432082893	0.21953622	1.60E-28	-2.862373884	-2.001791902	TRUE
+CI	speciesBLASCO	-1.288852251	0.179094069	6.18E-13	-1.639876627	-0.937827876	TRUE
+CI	speciesCALASA	-0.372006388	0.169004156	0.027724196	-0.703254535	-0.040758242	TRUE
+CI	speciesCASTCH	-6.746762093	1.494340143	6.34E-06	-9.675668773	-3.817855412	TRUE
+CI	speciesCRYPCH	-3.084813907	0.242737062	5.31E-37	-3.560578547	-2.609049266	TRUE
+CI	speciesCRYPCO	-0.072906312	0.16949782	0.667100156	-0.405122039	0.259309415	TRUE
+CI	speciesMACHCI	-1.391847039	0.193413104	6.19E-13	-1.770936723	-1.012757354	TRUE
+CI	speciesMEMELI	-1.46442076	0.179306619	3.16E-16	-1.815861733	-1.112979788	TRUE
+CI	speciesORMOGL	-1.242408649	0.180717463	6.20E-12	-1.596614876	-0.888202422	TRUE
+CI	speciesSYZYAC	-1.166629206	0.179059177	7.25E-11	-1.517585193	-0.815673218	TRUE
+CI	speciesSYZYRE	-1.371497891	0.181381883	3.99E-14	-1.727006383	-1.0159894	TRUE
+CI	season_sin	0.628724076	0.197294921	0.00143895	0.24202603	1.015422121	TRUE
+CI	season_cos	-0.238318261	0.180367886	0.18640473	-0.591839318	0.115202796	TRUE
+CI	log_interval_relative	0.577287488	0.142485531	5.09E-05	0.298015848	0.856559128	TRUE
+CI	year_trend	0.12042159	0.053441557	0.0242382	0.015676139	0.225167041	TRUE
+CI	L_short	0.557632434	0.026403796	5.28E-99	0.505880994	0.609383874	TRUE
+CI	W30_bg	0.444951067	0.086540989	2.73E-07	0.275330729	0.614571405	TRUE
+CI	ordinary_interaction	-0.005543304	0.027392787	0.83963245	-0.059233166	0.048146558	TRUE
+CI	speciesALPIJA:season_sin	-0.951841036	0.486032185	0.050184155	-1.904464119	0.000782048	TRUE
+CI	speciesAPORYU:season_sin	-1.398877359	0.357781401	9.23E-05	-2.100128905	-0.697625813	TRUE
+CI	speciesBLASCO:season_sin	0.006034729	0.313313884	0.98463292	-0.608060484	0.620129942	TRUE
+CI	speciesCALASA:season_sin	-1.360557592	0.289836248	2.68E-06	-1.928636638	-0.792478546	TRUE
+CI	speciesCASTCH:season_sin	-1.572060726	0.882913437	0.074987993	-3.302571062	0.158449611	TRUE
+CI	speciesCRYPCH:season_sin	-0.67867406	0.426739851	0.111751533	-1.515084168	0.157736049	TRUE
+CI	speciesCRYPCO:season_sin	-0.373189329	0.28513456	0.190595907	-0.932053067	0.185674408	TRUE
+CI	speciesMACHCI:season_sin	-0.088969174	0.310990793	0.774814564	-0.698511129	0.520572781	TRUE
+CI	speciesMEMELI:season_sin	-0.016244553	0.310417787	0.958264748	-0.624663415	0.592174309	TRUE
+CI	speciesORMOGL:season_sin	-1.344503959	0.311064886	1.54E-05	-1.954191136	-0.734816783	TRUE
+CI	speciesSYZYAC:season_sin	-0.232489243	0.299351208	0.437368985	-0.81921761	0.354239124	TRUE
+CI	speciesSYZYRE:season_sin	-0.859254544	0.310402887	0.005636837	-1.467644203	-0.250864885	TRUE
+CI	speciesALPIJA:season_cos	0.541673741	0.436088057	0.214192254	-0.313058851	1.396406333	TRUE
+CI	speciesAPORYU:season_cos	-0.847093135	0.343480973	0.013655466	-1.520315842	-0.173870429	TRUE
+CI	speciesBLASCO:season_cos	0.079939273	0.273832675	0.770342099	-0.45677277	0.616651317	TRUE
+CI	speciesCALASA:season_cos	-0.128767447	0.264302694	0.626118818	-0.646800727	0.389265833	TRUE
+CI	speciesCASTCH:season_cos	5.164665913	2.355197566	0.028316018	0.548478684	9.780853142	TRUE
+CI	speciesCRYPCH:season_cos	-0.665074817	0.387789947	0.086338108	-1.425143113	0.094993479	TRUE
+CI	speciesCRYPCO:season_cos	-0.321049702	0.25917432	0.21544165	-0.82903137	0.186931965	TRUE
+CI	speciesMACHCI:season_cos	-1.289454207	0.303101947	2.10E-05	-1.883534022	-0.695374392	TRUE
+CI	speciesMEMELI:season_cos	-0.119042646	0.27833586	0.668873739	-0.664580931	0.426495639	TRUE
+CI	speciesORMOGL:season_cos	0.039379848	0.281239	0.888642044	-0.511848593	0.590608289	TRUE
+CI	speciesSYZYAC:season_cos	-0.566294573	0.273639392	0.038499928	-1.102627781	-0.029961364	TRUE
+CI	speciesSYZYRE:season_cos	-0.05751119	0.280812657	0.837726278	-0.607903998	0.492881618	TRUE
+CT	(Intercept)	-3.951886812	0.127892031	1.19E-209	-4.202555193	-3.701218432	TRUE
+CT	speciesALPIJA	-3.114342801	0.268171815	3.53E-31	-3.639959559	-2.588726044	TRUE
+CT	speciesAPORYU	-2.432057758	0.219603236	1.66E-28	-2.862480101	-2.001635414	TRUE
+CT	speciesBLASCO	-1.289579244	0.179195698	6.18E-13	-1.640802812	-0.938355677	TRUE
+CT	speciesCALASA	-0.371800356	0.169081103	0.027881703	-0.703199317	-0.040401395	TRUE
+CT	speciesCASTCH	-6.744845402	1.494026689	6.35E-06	-9.673137713	-3.816553091	TRUE
+CT	speciesCRYPCH	-3.084863006	0.242802724	5.53E-37	-3.560756345	-2.608969666	TRUE
+CT	speciesCRYPCO	-0.073163734	0.169574001	0.666136781	-0.405528777	0.259201309	TRUE
+CT	speciesMACHCI	-1.39192024	0.193477215	6.28E-13	-1.771135582	-1.012704898	TRUE
+CT	speciesMEMELI	-1.464101058	0.179382531	3.30E-16	-1.815690818	-1.112511298	TRUE
+CT	speciesORMOGL	-1.242526054	0.180788593	6.29E-12	-1.596871697	-0.888180411	TRUE
+CT	speciesSYZYAC	-1.166918242	0.179133352	7.31E-11	-1.518019612	-0.815816872	TRUE
+CT	speciesSYZYRE	-1.371672555	0.181453887	4.05E-14	-1.727322175	-1.016022936	TRUE
+CT	season_sin	0.628993489	0.197412956	0.001441642	0.242064096	1.015922883	TRUE
+CT	season_cos	-0.239922408	0.180611226	0.184048825	-0.593920411	0.114075596	TRUE
+CT	log_interval_relative	0.577916457	0.142579341	5.05E-05	0.298460948	0.857371966	TRUE
+CT	year_trend	0.120273569	0.053470819	0.024491447	0.015470764	0.225076375	TRUE
+CT	L_short	0.557625447	0.026401206	5.08E-99	0.505879082	0.609371812	TRUE
+CT	W30_bg	0.444980616	0.08657717	2.75E-07	0.275289362	0.614671871	TRUE
+CT	ordinary_interaction	-0.005484375	0.027393868	0.841320681	-0.059176356	0.048207607	TRUE
+CT	timing_delta	-0.011150941	0.048810533	0.819293631	-0.106819586	0.084517703	TRUE
+CT	speciesALPIJA:season_sin	-0.952093226	0.4861394	0.050173973	-1.904926451	0.000739999	TRUE
+CT	speciesAPORYU:season_sin	-1.399958116	0.357972573	9.20E-05	-2.10158436	-0.698331873	TRUE
+CT	speciesBLASCO:season_sin	0.006400789	0.313483415	0.983709709	-0.608026704	0.620828282	TRUE
+CT	speciesCALASA:season_sin	-1.360643488	0.289993677	2.71E-06	-1.929031095	-0.792255881	TRUE
+CT	speciesCASTCH:season_sin	-1.570844102	0.88291193	0.075213068	-3.301351485	0.159663281	TRUE
+CT	speciesCRYPCH:season_sin	-0.678613375	0.4268697	0.111892611	-1.515277986	0.158051237	TRUE
+CT	speciesCRYPCO:season_sin	-0.373271937	0.28529767	0.190751379	-0.932455369	0.185911496	TRUE
+CT	speciesMACHCI:season_sin	-0.089052215	0.311148926	0.774721516	-0.698904109	0.52079968	TRUE
+CT	speciesMEMELI:season_sin	-0.016377461	0.310568348	0.957943977	-0.625091424	0.592336502	TRUE
+CT	speciesORMOGL:season_sin	-1.344914218	0.311226149	1.55E-05	-1.954917469	-0.734910966	TRUE
+CT	speciesSYZYAC:season_sin	-0.232850009	0.299519658	0.436916064	-0.819908538	0.35420852	TRUE
+CT	speciesSYZYRE:season_sin	-0.859347721	0.31055782	0.005655563	-1.468041049	-0.250654393	TRUE
+CT	speciesALPIJA:season_cos	0.54327233	0.436244497	0.213007128	-0.311766884	1.398311545	TRUE
+CT	speciesAPORYU:season_cos	-0.844688286	0.343781163	0.01400823	-1.518499365	-0.170877207	TRUE
+CT	speciesBLASCO:season_cos	0.080215028	0.273982372	0.769694589	-0.456790422	0.617220477	TRUE
+CT	speciesCALASA:season_cos	-0.126985534	0.264566764	0.631244897	-0.645536392	0.391565324	TRUE
+CT	speciesCASTCH:season_cos	5.162705421	2.354713092	0.028343516	0.54746776	9.777943082	TRUE
+CT	speciesCRYPCH:season_cos	-0.663730598	0.387951573	0.08710707	-1.424115681	0.096654485	TRUE
+CT	speciesCRYPCO:season_cos	-0.320012202	0.259363148	0.21726314	-0.828363972	0.188339567	TRUE
+CT	speciesMACHCI:season_cos	-1.287579732	0.303350668	2.19E-05	-1.88214704	-0.693012423	TRUE
+CT	speciesMEMELI:season_cos	-0.117659649	0.278538473	0.672719983	-0.663595056	0.428275758	TRUE
+CT	speciesORMOGL:season_cos	0.041503772	0.28153926	0.882802611	-0.510313178	0.593320722	TRUE
+CT	speciesSYZYAC:season_cos	-0.56525944	0.273814602	0.038980991	-1.10193606	-0.02858282	TRUE
+CT	speciesSYZYRE:season_cos	-0.056345785	0.281001484	0.841075677	-0.607108694	0.494417124	TRUE
+”；
+
+
+
