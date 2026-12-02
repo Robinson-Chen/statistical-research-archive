@@ -1,0 +1,281 @@
+“# 现在请优先运行第三阶段脚本。 先完成香楠单物种试运行，再切换 ALL。
+# 下一轮最有价值的是查看 01_model_comparison.csv、02_fixed_effects.csv 和 03_chronological_holdout.csv 的实际结果，
+# 根据模型是否收敛及预测是否改善，决定是否需要调整模型结构、开展时间分块验证，再继续幼苗存活分析。
+
+
+rm(list = ls())
+setwd("B:/423/数据/8_数据处理/13个物种模拟数据/")
+
+options(stringsAsFactors=FALSE)
+DATA_DIR <- "B:/423/数据/8_数据处理/"
+MASTER_SEED <- 20261130L
+REPLICATE <- 1L
+SCENARIO <- "match_density"
+ANALYSIS <- "ALL"
+#ANALYSIS <- "AIDICA"
+TEST_FROM_YEAR <- 2022L
+RUN_HOLDOUT <- TRUE
+RUN_C24_SENSITIVITY <- TRUE
+RUN_DHARMA <- FALSE
+RANDOM_SPECIES_STATION <- FALSE
+set.seed(20261130)
+packages <- c("data.table","glmmTMB")
+missing_packages <- packages[!vapply(packages,requireNamespace,logical(1),quietly=TRUE)]
+if(length(missing_packages)) stop("请先安装：",paste(missing_packages,collapse=", "),call.=FALSE)
+library(data.table)
+need <- function(ok,msg) if(!isTRUE(ok)) stop(msg,call.=FALSE)
+RUN_DIR <- file.path(DATA_DIR,paste0("SIMULATED_13species_V2_",MASTER_SEED),sprintf("rep_%03d",REPLICATE),SCENARIO)
+INPUT <- file.path(RUN_DIR,"PAPER_STAGE2","04_station_recruit_common.csv")
+OUT_DIR <- file.path(RUN_DIR,"PAPER_STAGE3",ANALYSIS)
+need(file.exists(INPUT),paste("找不到第二阶段共同窗口数据：",INPUT))
+need(ANALYSIS=="ALL" || ANALYSIS %in% c("AIDICA","CRYPCO","CALASA","MACHCI","ORMOGL","SYZYAC","ALPIJA","BLASCO","MEMELI","SYZYRE","APORYU","CRYPCH","CASTCH"),"ANALYSIS必须是ALL或13物种代码之一")
+dir.create(OUT_DIR,recursive=TRUE,showWarnings=FALSE)
+d <- fread(INPUT,encoding="UTF-8",showProgress=FALSE)
+required <- c("species","mark","interval","interval_start","interval_end","interval_days","year_end","first_record_count","area_m2","n_plots_valid","known_plots","supply_short_per_m2","log_seed_short","log_seed_long","seed_weighted_anomaly_short","match_anomaly_x_logseed","water_anomaly_mean")
+need(all(required %in% names(d)),paste("输入字段不足：",paste(setdiff(required,names(d)),collapse=",")))
+if(ANALYSIS!="ALL") d <- d[species==ANALYSIS]
+need(nrow(d)>0 && uniqueN(d$interval)>5,"分析数据为空或有效调查区间太少")
+need(!anyDuplicated(d[,.(species,mark,interval)]),"物种×站点×调查区间有重复键")
+d[,first_record_count:=as.integer(first_record_count)]
+need(all(!is.na(d$first_record_count) & d$first_record_count>=0),"首次记录数包含负数或缺测")
+d[,complete_3plots:=known_plots==3L & n_plots_valid==3L]
+d[,log_interval_relative:=log(interval_days/90)]
+d[,year_trend:=(year_end-2015)/5]
+schedule <- unique(d[,.(interval,interval_start,interval_end)])
+need(!anyDuplicated(schedule$interval),"同一调查区间出现不一致的日期")
+season <- t(vapply(seq_len(nrow(schedule)),function(i) {
+  ds <- seq(as.Date(schedule$interval_start[i])+1L,as.Date(schedule$interval_end[i]),by="day")
+  theta <- 2*pi*(as.integer(format(ds,"%j"))-.5)/365.25
+  c(sin=mean(sin(theta)),cos=mean(cos(theta)))
+},numeric(2)))
+d[,season_sin:=season[match(interval,schedule$interval),"sin"]]
+d[,season_cos:=season[match(interval,schedule$interval),"cos"]]
+d[,log_area_m2:=log(area_m2)]
+finite_cols <- c("first_record_count","log_interval_relative","year_trend","season_sin","season_cos","log_area_m2","log_seed_short","log_seed_long","water_anomaly_mean","match_anomaly_x_logseed")
+for(nm in finite_cols) need(all(is.finite(d[[nm]])),paste("存在非有限模型变量：",nm))
+need(all(d$area_m2>0 & d$interval_days>0),"面积或调查时长无效")
+d[,mark:=factor(mark)]
+d[,species:=factor(species)]
+need(uniqueN(d$mark)==149L,"站点数不是149，请检查筛选")
+cat("分析范围：",ANALYSIS,"；行数：",nrow(d),"；新增幼苗：",sum(d$first_record_count),"；区间：",uniqueN(d$interval),"\n")
+sp_summary <- d[,.(n_rows=.N,recruits=sum(first_record_count),nonzero_rows=sum(first_record_count>0),seed_positive_rows=sum(supply_short_per_m2>0),n_stations=uniqueN(mark),n_intervals=uniqueN(interval)),by=species]
+sp_summary[,recruit_zero_fraction:=1-nonzero_rows/n_rows]
+fwrite(sp_summary,file.path(OUT_DIR,"00_analysis_sample.csv"),bom=TRUE)
+model_terms <- list(M0=character(),M1=c("log_seed_short"),M2=c("log_seed_short","water_anomaly_mean","match_anomaly_x_logseed"),M3=c("log_seed_long"))
+make_formula <- function(name) {
+  base <- c(if(ANALYSIS=="ALL") "species", "season_sin","season_cos","log_interval_relative","year_trend")
+  random_term <- if(ANALYSIS=="ALL" && RANDOM_SPECIES_STATION) "(1|species:mark)" else "(1|mark)"
+  rhs <- c(base,model_terms[[name]],"offset(log_area_m2)",random_term)
+  as.formula(paste("first_record_count ~",paste(rhs,collapse=" + ")))
+}
+fit_one <- function(name,dat) {
+  notes <- character()
+  obj <- tryCatch(withCallingHandlers(glmmTMB::glmmTMB(formula=make_formula(name),data=dat,family=glmmTMB::nbinom2(link="log"),control=glmmTMB::glmmTMBControl(optCtrl=list(iter.max=600L,eval.max=900L))),warning=function(w) {notes <<- c(notes,conditionMessage(w));invokeRestart("muffleWarning")}),error=function(e)e)
+  if(inherits(obj,"error")) return(list(model=NULL,ok=FALSE,note=conditionMessage(obj)))
+  good <- isTRUE(as.integer(obj$fit$convergence)==0L) && isTRUE(obj$sdr$pdHess)
+  list(model=obj,ok=good,note=paste(c(if(!good) "优化器或Hessian未通过检查",notes),collapse=" | "))
+}
+model_ids <- names(model_terms)
+fits <- setNames(lapply(model_ids,function(m) {message("拟合全样本模型：",m);fit_one(m,d)}),model_ids)
+model_result <- rbindlist(lapply(model_ids,function(m) {
+  z <- fits[[m]]
+  data.table(model=m,rows=nrow(d),converged=z$ok,AIC=if(is.null(z$model)) NA_real_ else as.numeric(AIC(z$model)),logLik=if(is.null(z$model)) NA_real_ else as.numeric(logLik(z$model)),message=z$note)
+}),fill=TRUE)
+if(any(model_result$converged)) model_result[,delta_AIC:=AIC-min(AIC[converged],na.rm=TRUE)] else model_result[,delta_AIC:=NA_real_]
+fwrite(model_result,file.path(OUT_DIR,"01_model_comparison.csv"),bom=TRUE)
+coef_result <- rbindlist(lapply(model_ids,function(m) {
+  z <- fits[[m]]
+  if(is.null(z$model)) return(NULL)
+  x <- summary(z$model)$coefficients$cond
+  data.table(model=m,term=rownames(x),estimate=x[,1],std_error=x[,2],z_value=x[,3],p_value=x[,4],exp_estimate=exp(x[,1]),converged=z$ok)
+}),fill=TRUE)
+fwrite(coef_result,file.path(OUT_DIR,"02_fixed_effects.csv"),bom=TRUE)
+saveRDS(fits,file.path(OUT_DIR,"MODEL_FITS.rds"),compress=TRUE)
+if(RUN_HOLDOUT) {
+  train <- d[year_end<TEST_FROM_YEAR]
+  test <- d[year_end>=TEST_FROM_YEAR]
+  need(nrow(train)>0 && nrow(test)>0,"验证集或训练集为空，请调整TEST_FROM_YEAR")
+  cat("时间验证：训练截至",TEST_FROM_YEAR-1L,"年；验证自",TEST_FROM_YEAR,"年；训练行数",nrow(train),"；验证行数",nrow(test),"\n")
+  cv <- rbindlist(lapply(model_ids,function(m) {
+    message("按年份留出拟合：",m)
+    z <- fit_one(m,train)
+    if(is.null(z$model) || !z$ok) return(data.table(model=m,converged=FALSE,n_train=nrow(train),n_test=nrow(test),mae=NA_real_,rmse=NA_real_,mean_nb_logloss=NA_real_,observed_total=sum(test$first_record_count),predicted_total=NA_real_,message=z$note))
+    pred <- tryCatch(as.numeric(predict(z$model,newdata=test,type="response",re.form=NULL)),error=function(e)e)
+    if(inherits(pred,"error") || any(!is.finite(pred)) || any(pred<0)) return(data.table(model=m,converged=FALSE,n_train=nrow(train),n_test=nrow(test),mae=NA_real_,rmse=NA_real_,mean_nb_logloss=NA_real_,observed_total=sum(test$first_record_count),predicted_total=NA_real_,message="留出集预测失败"))
+    shape <- as.numeric(sigma(z$model))[1L]
+    score <- if(is.finite(shape) && shape>0) -mean(dnbinom(test$first_record_count,size=shape,mu=pmax(pred,1e-12),log=TRUE)) else NA_real_
+    data.table(model=m,converged=TRUE,n_train=nrow(train),n_test=nrow(test),mae=mean(abs(test$first_record_count-pred)),rmse=sqrt(mean((test$first_record_count-pred)^2)),mean_nb_logloss=score,observed_total=sum(test$first_record_count),predicted_total=sum(pred),message=z$note)
+  }),fill=TRUE)
+  fwrite(cv,file.path(OUT_DIR,"03_chronological_holdout.csv"),bom=TRUE)
+  print(cv[,.(model,converged,mae,rmse,mean_nb_logloss,observed_total,predicted_total)])
+}
+if(RUN_C24_SENSITIVITY && isTRUE(fits$M2$ok)) {
+  without <- d[as.character(mark)!="C24"]
+  fit_without <- fit_one("M2",without)
+  terms <- c("log_seed_short","water_anomaly_mean","match_anomaly_x_logseed")
+  full_coef <- glmmTMB::fixef(fits$M2$model)$cond
+  cut_coef <- if(!is.null(fit_without$model)) glmmTMB::fixef(fit_without$model)$cond else numeric()
+  sens <- data.table(term=terms,with_C24=unname(full_coef[terms]),without_C24=unname(cut_coef[terms]),converged_without=fit_without$ok,message=fit_without$note)
+  sens[,difference:=without_C24-with_C24]
+  fwrite(sens,file.path(OUT_DIR,"04_C24_sensitivity.csv"),bom=TRUE)
+}
+if(RUN_DHARMA && isTRUE(fits$M2$ok)) {
+  if(!requireNamespace("DHARMa",quietly=TRUE)) stop("诊断需要先安装DHARMa",call.=FALSE)
+  set.seed(20261130)
+  simres <- DHARMa::simulateResiduals(fittedModel=fits$M2$model,n=100,plot=FALSE)
+  png(file.path(OUT_DIR,"05_M2_DHARMa_diagnostics.png"),width=1400,height=950,res=160)
+  plot(simres)
+  dev.off()
+  saveRDS(list(dispersion=DHARMa::testDispersion(simres),zero=DHARMa::testZeroInflation(simres)),file.path(OUT_DIR,"05_M2_DHARMa_tests.rds"))
+}
+readme <- c("本脚本只分析观测层数据，不使用SIMULATION_TRUTH.rds。","M0/M1/M2/M3在相同共同窗口样本上拟合；M1与M3只替换种子时滞代理。","M2是供给加权异常与普通水分背景的候选统计模型；不能直接识别真实出苗与首次发现前死亡。","因全部站点共享同一时期的水分，单次glmmTMB的行级Wald p值可能偏乐观。需要后续时间块重抽样和独立重复模拟验证。","模型将面积用作offset；调查区间长度是估计系数的解释项而不是offset，避免与积分后的历史供给重复暴露调整。","season_sin/cos是调查区间内逐日周期的平均，不是只采用调查结束月份。","C24只纳入2平方米已知面积；主分析保留，敏感性分析排除C24。","时间验证使用2022年之前拟合和2022年及以后验证；不会让验证集响应进入训练；使用已知站点随机效应预测。","AIC越低拟合越好；留出负二项对数损失、MAE和RMSE越低预测越好。","模型比较必须先检查converged和诊断；示例模型不是已经验证的最终论文模型。","ANALYSIS=AIDICA为单物种试运行，改成ALL为13物种联合固定物种截距分析。","ALL下默认使用站点随机截距；更复杂的物种×站点随机效应需检查计算量及收敛。","若要报告严格的时间分块交叉验证、稳定区间和参数覆盖率，需另外进行多个时间折、多次模拟及不确定性传播。")
+writeLines(readme,file.path(OUT_DIR,"README_STAGE3.txt"),useBytes=TRUE)
+cat("模型结果目录：",normalizePath(OUT_DIR,winslash="/",mustWork=TRUE),"\n")
+cat("模型收敛情况：\n")
+print(model_result[,.(model,converged,AIC,delta_AIC,message)])
+
+”。
+
+现在，我正常运行了以上代码，并得到输出的结果。
+“> cat("模型结果目录：",normalizePath(OUT_DIR,winslash="/",mustWork=TRUE),"\n")
+模型结果目录： B:/423/数据/8_数据处理/SIMULATED_13species_V2_20261130/rep_001/match_density/PAPER_STAGE3/ALL 
+> cat("模型收敛情况：\n")
+模型收敛情况：
+> print(model_result[,.(model,converged,AIC,delta_AIC,message)])
+    model converged      AIC delta_AIC message
+   <char>    <lgcl>    <num>     <num>  <char>
+1:     M0      TRUE 33222.24 3466.0629        
+2:     M1      TRUE 30044.41  288.2289        
+3:     M2      TRUE 29756.18    0.0000        
+4:     M3      TRUE 30480.10  723.9222   ”。
+
+00_analysis_sample.csv：
+“
+species	n_rows	recruits	nonzero_rows	seed_positive_rows	n_stations	n_intervals	recruit_zero_fraction
+AIDICA	5513	1702	1295	4857	149	37	0.765100671
+CRYPCO	5513	924	689	1529	149	37	0.875022674
+CALASA	5513	584	531	2377	149	37	0.903682206
+MACHCI	5513	385	306	1627	149	37	0.94449483
+ORMOGL	5513	304	251	1847	149	37	0.95447125
+SYZYAC	5513	390	323	2163	149	37	0.94141121
+ALPIJA	5513	24	24	19	149	37	0.995646653
+BLASCO	5513	310	290	2758	149	37	0.947397061
+MEMELI	5513	270	248	2901	149	37	0.955015418
+SYZYRE	5513	238	216	1936	149	37	0.96081988
+APORYU	5513	116	105	1969	149	37	0.980954108
+CRYPCH	5513	50	49	2646	149	37	0.991111917
+CASTCH	5513	20	19	4066	149	37	0.996553601
+”；
+
+01_model_comparison.csv：
+“
+model	rows	converged	AIC	logLik	message	delta_AIC
+M0	71669	TRUE	33222.23943	-16592.11972		3466.062888
+M1	71669	TRUE	30044.4054	-15002.2027		288.2288553
+M2	71669	TRUE	29756.17655	-14856.08827		0
+M3	71669	TRUE	30480.09873	-15220.04937		723.9221853
+”；
+
+02_fixed_effects.csv：
+“
+model	term	estimate	std_error	z_value	p_value	exp_estimate	converged
+M0	(Intercept)	-2.533508012	0.044397378	-57.06436063	0	0.079380065	TRUE
+M0	speciesALPIJA	-4.26947801	0.207375921	-20.5881087	3.51E-94	0.013989083	TRUE
+M0	speciesAPORYU	-2.694928198	0.09978133	-27.00834108	1.18E-160	0.067547232	TRUE
+M0	speciesBLASCO	-1.706741371	0.067453567	-25.30246293	3.00E-141	0.181456128	TRUE
+M0	speciesCALASA	-1.040887064	0.055116261	-18.88529885	1.51E-79	0.353141284	TRUE
+M0	speciesCASTCH	-4.450129367	0.22655704	-19.64242369	6.71E-86	0.011677056	TRUE
+M0	speciesCRYPCH	-3.537135588	0.146069964	-24.215352	1.53E-129	0.029096552	TRUE
+M0	speciesCRYPCO	-0.615024007	0.04909063	-12.52833814	5.22E-36	0.540627916	TRUE
+M0	speciesMACHCI	-1.527539824	0.062809884	-24.32005492	1.20E-130	0.217069039	TRUE
+M0	speciesMEMELI	-1.851396803	0.070953859	-26.09296826	4.38E-150	0.15701769	TRUE
+M0	speciesORMOGL	-1.72327243	0.067996733	-25.3434593	1.06E-141	0.178481124	TRUE
+M0	speciesSYZYAC	-1.510179222	0.062514714	-24.15718033	6.28E-129	0.22087039	TRUE
+M0	speciesSYZYRE	-1.97725171	0.074384741	-26.58141537	1.11E-155	0.138449214	TRUE
+M0	season_sin	0.288892095	0.031150986	9.273931003	1.79E-20	1.334947673	TRUE
+M0	season_cos	-0.354080525	0.027688	-12.78823041	1.91E-37	0.701818451	TRUE
+M0	log_interval_relative	0.210233686	0.058621192	3.586308632	0.000335392	1.233966386	TRUE
+M0	year_trend	0.179528057	0.020342888	8.825101603	1.09E-18	1.196652478	TRUE
+M1	(Intercept)	-4.301443694	0.048248338	-89.15216381	0	0.013548984	TRUE
+M1	speciesALPIJA	-2.263027771	0.209544535	-10.79974607	3.45E-27	0.104035013	TRUE
+M1	speciesAPORYU	-1.635548763	0.10062219	-16.25435459	2.08E-59	0.194845418	TRUE
+M1	speciesBLASCO	-0.645265804	0.066855483	-9.651651237	4.84E-22	0.524523103	TRUE
+M1	speciesCALASA	0.291439486	0.056600707	5.149043253	2.62E-07	1.338352642	TRUE
+M1	speciesCASTCH	-4.028923078	0.226286788	-17.80449979	6.52E-71	0.017793482	TRUE
+M1	speciesCRYPCH	-2.446871901	0.145937737	-16.76654679	4.29E-63	0.086563944	TRUE
+M1	speciesCRYPCO	0.87488449	0.052252108	16.74352519	6.31E-63	2.398598215	TRUE
+M1	speciesMACHCI	-0.251080773	0.064255626	-3.907529782	9.32E-05	0.777959531	TRUE
+M1	speciesMEMELI	-0.905319807	0.07006355	-12.92140927	3.41E-38	0.404412531	TRUE
+M1	speciesORMOGL	-0.430519415	0.069112963	-6.229213696	4.69E-10	0.650171299	TRUE
+M1	speciesSYZYAC	-0.430607606	0.0629817	-6.837027379	8.09E-12	0.650113961	TRUE
+M1	speciesSYZYRE	-0.655472529	0.075127156	-8.724841502	2.67E-18	0.519196669	TRUE
+M1	season_sin	0.057593777	0.029951757	1.922884757	0.054494525	1.059284602	TRUE
+M1	season_cos	-0.374473887	0.026780084	-13.98329746	1.97E-44	0.687650966	TRUE
+M1	log_interval_relative	-0.046178095	0.055128649	-0.837642423	0.402231559	0.954871889	TRUE
+M1	year_trend	-0.054787918	0.019771696	-2.771027757	0.005587966	0.946685901	TRUE
+M1	log_seed_short	0.996063704	0.016869379	59.04566542	0	2.707602897	TRUE
+M2	(Intercept)	-4.517301928	0.049841192	-90.63390625	0	0.010918443	TRUE
+M2	speciesALPIJA	-2.184538526	0.209591766	-10.42282607	1.95E-25	0.112529651	TRUE
+M2	speciesAPORYU	-1.596552518	0.100325893	-15.91366373	5.09E-57	0.202593754	TRUE
+M2	speciesBLASCO	-0.57384002	0.066633626	-8.611868464	7.19E-18	0.563357974	TRUE
+M2	speciesCALASA	0.355435568	0.056487065	6.2923356	3.13E-10	1.426801988	TRUE
+M2	speciesCASTCH	-3.995374749	0.226042791	-17.67530265	6.50E-70	0.01840055	TRUE
+M2	speciesCRYPCH	-2.438708939	0.145835822	-16.72229019	9.02E-63	0.087273454	TRUE
+M2	speciesCRYPCO	0.933409967	0.05199206	17.95293279	4.55E-72	2.543166524	TRUE
+M2	speciesMACHCI	-0.146795734	0.064114033	-2.289603828	0.022044293	0.863470337	TRUE
+M2	speciesMEMELI	-0.876561702	0.069699373	-12.57632114	2.85E-36	0.416211513	TRUE
+M2	speciesORMOGL	-0.342384121	0.069006571	-4.961616176	6.99E-07	0.710075398	TRUE
+M2	speciesSYZYAC	-0.376722635	0.062409123	-6.0363392	1.58E-09	0.68610635	TRUE
+M2	speciesSYZYRE	-0.596069311	0.074957463	-7.952100934	1.83E-15	0.550973089	TRUE
+M2	season_sin	0.092725871	0.030774414	3.013083275	0.002586079	1.09716093	TRUE
+M2	season_cos	-0.49072145	0.027278243	-17.98948192	2.36E-72	0.612184574	TRUE
+M2	log_interval_relative	0.167080485	0.053089587	3.147142287	0.001648747	1.181849382	TRUE
+M2	year_trend	0.102775167	0.022272686	4.614403859	3.94E-06	1.108242212	TRUE
+M2	log_seed_short	1.026719794	0.016819204	61.04449316	0	2.791892816	TRUE
+M2	water_anomaly_mean	0.314957522	0.042460478	7.417663063	1.19E-13	1.370201106	TRUE
+M2	match_anomaly_x_logseed	0.119667203	0.017323151	6.907935254	4.92E-12	1.127121687	TRUE
+M3	(Intercept)	-4.774952581	0.055657852	-85.79117635	0	0.008438484	TRUE
+M3	speciesALPIJA	-1.713305919	0.211962897	-8.083046345	6.32E-16	0.180268852	TRUE
+M3	speciesAPORYU	-1.363127687	0.100964955	-13.50099833	1.54E-41	0.255859276	TRUE
+M3	speciesBLASCO	-0.37546733	0.069096375	-5.433965681	5.51E-08	0.686968163	TRUE
+M3	speciesCALASA	0.722590762	0.061426027	11.7635926	6.01E-32	2.059762659	TRUE
+M3	speciesCASTCH	-4.24453801	0.226366198	-18.75075893	1.91E-78	0.014342358	TRUE
+M3	speciesCRYPCH	-2.221897831	0.146634045	-15.15267369	7.27E-52	0.108403183	TRUE
+M3	speciesCRYPCO	1.316093355	0.058131141	22.64007434	1.75E-113	3.728825689	TRUE
+M3	speciesMACHCI	0.232666632	0.068293701	3.406853469	0.000657164	1.261960712	TRUE
+M3	speciesMEMELI	-0.675838761	0.071538247	-9.447236834	3.48E-21	0.508729539	TRUE
+M3	speciesORMOGL	-0.102309275	0.071472039	-1.43145873	0.152298787	0.902750311	TRUE
+M3	speciesSYZYAC	-0.156361742	0.065193392	-2.398429289	0.016465555	0.855249755	TRUE
+M3	speciesSYZYRE	-0.295547496	0.077834673	-3.79711874	0.000146388	0.744124071	TRUE
+M3	season_sin	0.286470888	0.02941721	9.738207215	2.07E-22	1.331719398	TRUE
+M3	season_cos	-0.297849127	0.0268245	-11.1036228	1.20E-28	0.742413342	TRUE
+M3	log_interval_relative	-0.346679441	0.056548542	-6.130652155	8.75E-10	0.707031937	TRUE
+M3	year_trend	-0.072350669	0.020198263	-3.582024359	0.000340942	0.930204645	TRUE
+M3	log_seed_long	1.243450879	0.022738161	54.68563952	0	3.467558969	TRUE
+”；
+
+
+03_chronological_holdout.csv：
+“
+model	converged	n_train	n_test	mae	rmse	mean_nb_logloss	observed_total	predicted_total	message
+M0	TRUE	56173	15496	0.164307101	0.377486866	0.276332335	1430	1610.020506	
+M1	TRUE	56173	15496	0.130821889	0.341471769	0.24399824	1430	1259.264499	
+M2	TRUE	56173	15496	0.134548912	0.336603322	0.240659822	1430	1368.925656	
+M3	TRUE	56173	15496	0.13101212	0.347252977	0.247978289	1430	1245.161905	
+”；
+
+04_C24_sensitivity.csv：
+“
+term	with_C24	without_C24	converged_without	message	difference
+log_seed_short	1.026719794	1.025823059	TRUE		-0.000896735
+water_anomaly_mean	0.314957522	0.316049904	TRUE		0.001092382
+match_anomaly_x_logseed	0.119667203	0.118347121	TRUE		-0.001320082
+”。
+
+
+
+
+
+
+
+
