@@ -1,0 +1,403 @@
+“## 第三阶段 stage 3B 检验#######
+
+rm(list = ls())
+setwd("B:/423/数据/8_数据处理/13个物种模拟数据/")
+
+options(stringsAsFactors=FALSE)
+DATA_DIR <- "B:/423/数据/8_数据处理/"
+MASTER_SEED <- 20261130L
+REPLICATE <- 1L
+SCENARIO <- "match_density"
+RUN_DIAGNOSTICS <- TRUE
+RUN_SPECIES_HOLDOUT <- TRUE
+
+RUN_ROLLING_VALIDATION <- TRUE
+#RUN_ROLLING_VALIDATION <- FALSE
+
+DIAGNOSTIC_SIMULATIONS <- 150L
+VALIDATION_BLOCKS <- data.frame(start=c(2019L,2022L,2024L),end=c(2020L,2023L,2025L))
+set.seed(20261201L)
+required_packages <- c("data.table","glmmTMB")
+missing_packages <- required_packages[!vapply(required_packages,requireNamespace,logical(1),quietly=TRUE)]
+if(length(missing_packages)) stop("请先安装：",paste(missing_packages,collapse=", "))
+library(data.table)
+need <- function(condition,message) if(!isTRUE(condition)) stop(message,call.=FALSE)
+RUN_DIR <- file.path(DATA_DIR,paste0("SIMULATED_13species_V2_",MASTER_SEED),sprintf("rep_%03d",REPLICATE),SCENARIO)
+INPUT <- file.path(RUN_DIR,"PAPER_STAGE2","04_station_recruit_common.csv")
+OUT_DIR <- file.path(RUN_DIR,"PAPER_STAGE3B")
+need(file.exists(INPUT),paste("缺少输入：",INPUT))
+dir.create(OUT_DIR,recursive=TRUE,showWarnings=FALSE)
+d <- fread(INPUT,encoding="UTF-8",showProgress=FALSE)
+required_columns <- c("species","mark","interval","interval_start","interval_end","interval_days","year_end","first_record_count","area_m2","log_seed_short","water_anomaly_mean","match_anomaly_x_logseed")
+need(all(required_columns %in% names(d)),paste("缺少字段：",paste(setdiff(required_columns,names(d)),collapse=",")))
+need(nrow(d)==71669L && uniqueN(d$interval)==37L,"当前不是已核对的71,669行、37期共同样本；请检查输入和情景")
+need(!anyDuplicated(d[,.(species,mark,interval)]),"分析键重复")
+need(all(is.finite(d$log_seed_short) & is.finite(d$water_anomaly_mean) & is.finite(d$match_anomaly_x_logseed) & d$interval_days>0 & d$area_m2>0),"模型变量存在缺失或无效值")
+d[,first_record_count:=as.integer(first_record_count)]
+d[,species:=factor(species)]
+d[,mark:=factor(mark)]
+d[,log_area_m2:=log(area_m2)]
+d[,log_interval_relative:=log(interval_days/90)]
+d[,year_trend:=(year_end-2015)/5]
+d[,seed_x_interval_water:=log_seed_short*water_anomaly_mean]
+schedule <- unique(d[,.(interval,interval_start,interval_end)])
+need(!anyDuplicated(schedule$interval),"调查日历冲突")
+season <- t(vapply(seq_len(nrow(schedule)),function(i) {
+  from <- as.Date(schedule$interval_start[i])
+  to <- as.Date(schedule$interval_end[i])
+  ds <- seq(from+1L,to,by="day")
+  theta <- 2*pi*(as.integer(format(ds,"%j"))-.5)/365.25
+  c(sin=mean(sin(theta)),cos=mean(cos(theta)))
+},numeric(2)))
+d[,season_sin:=season[match(interval,schedule$interval),"sin"]]
+d[,season_cos:=season[match(interval,schedule$interval),"cos"]]
+model_terms <- list(M1="log_seed_short",M1W="log_seed_short + water_anomaly_mean",M1W_INT="log_seed_short + water_anomaly_mean + seed_x_interval_water",M2="log_seed_short + water_anomaly_mean + match_anomaly_x_logseed",M2_PLUS="log_seed_short + water_anomaly_mean + seed_x_interval_water + match_anomaly_x_logseed")
+formula_for <- function(name) as.formula(paste("first_record_count ~ species + season_sin + season_cos + log_interval_relative + year_trend +",model_terms[[name]],"+ offset(log_area_m2) + (1|mark)"))
+fit_model <- function(name,data) {
+  warnings <- character()
+  obj <- tryCatch(withCallingHandlers(glmmTMB::glmmTMB(formula_for(name),data=data,family=glmmTMB::nbinom2(link="log"),control=glmmTMB::glmmTMBControl(optCtrl=list(iter.max=600L,eval.max=900L))),warning=function(w){warnings <<- c(warnings,conditionMessage(w));invokeRestart("muffleWarning")}),error=function(e)e)
+  if(inherits(obj,"error")) return(list(model=NULL,converged=FALSE,note=conditionMessage(obj)))
+  ok <- isTRUE(as.integer(obj$fit$convergence)==0L) && isTRUE(obj$sdr$pdHess)
+  list(model=obj,converged=ok,note=paste(c(if(!ok) "收敛或Hessian检查失败",warnings),collapse=" | "))
+}
+model_names <- names(model_terms)
+full_fits <- setNames(lapply(model_names,function(name){message("全样本拟合：",name);fit_model(name,d)}),model_names)
+comparison <- rbindlist(lapply(model_names,function(name){f <- full_fits[[name]];data.table(model=name,converged=f$converged,AIC=if(is.null(f$model)) NA_real_ else as.numeric(AIC(f$model)),logLik=if(is.null(f$model)) NA_real_ else as.numeric(logLik(f$model)),message=f$note)}),fill=TRUE)
+if(any(comparison$converged)) comparison[,delta_AIC:=AIC-min(AIC[converged],na.rm=TRUE)] else comparison[,delta_AIC:=NA_real_]
+fwrite(comparison,file.path(OUT_DIR,"01_nested_model_comparison.csv"),bom=TRUE)
+coefs <- rbindlist(lapply(model_names,function(name){f <- full_fits[[name]];if(is.null(f$model)) return(NULL);z <- summary(f$model)$coefficients$cond;data.table(model=name,term=rownames(z),estimate=z[,1],std_error=z[,2],z_value=z[,3],p_value=z[,4],converged=f$converged)}),fill=TRUE)
+fwrite(coefs,file.path(OUT_DIR,"02_nested_model_coefficients.csv"),bom=TRUE)
+corvars <- c("log_seed_short","water_anomaly_mean","seed_x_interval_water","match_anomaly_x_logseed")
+correlation <- cor(d[,..corvars],use="complete.obs")
+fwrite(as.data.table(correlation,keep.rownames="variable"),file.path(OUT_DIR,"03_predictor_correlations.csv"),bom=TRUE)
+predict_score <- function(name,training,test) {
+  f <- fit_model(name,training)
+  if(!f$converged || is.null(f$model)) return(data.table(model=name,converged=FALSE,mae=NA_real_,rmse=NA_real_,mean_nb_logloss=NA_real_,observed_total=sum(test$first_record_count),predicted_total=NA_real_,total_bias_percent=NA_real_,message=f$note))
+  mu <- tryCatch(as.numeric(predict(f$model,newdata=test,type="response",re.form=NULL)),error=function(e)e)
+  if(inherits(mu,"error") || any(!is.finite(mu)) || any(mu<0)) return(data.table(model=name,converged=FALSE,mae=NA_real_,rmse=NA_real_,mean_nb_logloss=NA_real_,observed_total=sum(test$first_record_count),predicted_total=NA_real_,total_bias_percent=NA_real_,message="预测失败"))
+  size <- as.numeric(sigma(f$model))[1L]
+  loss <- if(is.finite(size) && size>0) -mean(dnbinom(test$first_record_count,size=size,mu=pmax(mu,1e-12),log=TRUE)) else NA_real_
+  observed <- sum(test$first_record_count)
+  data.table(model=name,converged=TRUE,mae=mean(abs(test$first_record_count-mu)),rmse=sqrt(mean((test$first_record_count-mu)^2)),mean_nb_logloss=loss,observed_total=observed,predicted_total=sum(mu),total_bias_percent=if(observed>0) 100*(sum(mu)/observed-1) else NA_real_,message=f$note)
+}
+if(RUN_SPECIES_HOLDOUT) {
+  training <- d[year_end<2022L]
+  test <- copy(d[year_end>=2022L])
+  species_scores <- vector("list",3L)
+  for(j in seq_along(c("M1","M2","M2_PLUS"))) {
+    name <- c("M1","M2","M2_PLUS")[j]
+    message("按物种统计2022年后留出预测：",name)
+    fitted <- fit_model(name,training)
+    if(!fitted$converged || is.null(fitted$model)) {warning(paste("按物种留出拟合未收敛：",name));next}
+    mu <- tryCatch(as.numeric(predict(fitted$model,newdata=test,type="response",re.form=NULL)),error=function(e)e)
+    if(inherits(mu,"error") || any(!is.finite(mu)) || any(mu<0)) {warning(paste("按物种留出预测失败：",name));next}
+    temp <- copy(test[,.(species,interval,year_end,first_record_count)])
+    temp[,predicted:=mu]
+    species_scores[[j]] <- temp[,.(n_rows=.N,observed_total=sum(first_record_count),predicted_total=sum(predicted),MAE=mean(abs(first_record_count-predicted)),RMSE=sqrt(mean((first_record_count-predicted)^2))),by=species][,model:=name]
+  }
+  species_scores <- rbindlist(species_scores,fill=TRUE)
+  if(nrow(species_scores)) {
+    species_scores[,bias_percent:=ifelse(observed_total>0,100*(predicted_total/observed_total-1),NA_real_)]
+    setcolorder(species_scores,c("model","species","n_rows","observed_total","predicted_total","bias_percent","MAE","RMSE"))
+    fwrite(species_scores,file.path(OUT_DIR,"04_species_holdout_calibration.csv"),bom=TRUE)
+  }
+}
+if(RUN_ROLLING_VALIDATION) {
+  folds <- vector("list",nrow(VALIDATION_BLOCKS))
+  for(i in seq_len(nrow(VALIDATION_BLOCKS))) {
+    from <- VALIDATION_BLOCKS$start[i]
+    to <- VALIDATION_BLOCKS$end[i]
+    training <- d[year_end<from]
+    test <- d[year_end>=from & year_end<=to]
+    need(nrow(training)>0 && nrow(test)>0 && uniqueN(training$interval)>=8L,"验证块的训练集或测试集不足")
+    message("时间验证块：",from,"-",to)
+    z <- rbindlist(lapply(model_names,function(name){message("验证拟合：",name);predict_score(name,training,test)}),fill=TRUE)
+    z[,`:=`(test_from=from,test_to=to,n_train=nrow(training),n_test=nrow(test),n_train_intervals=uniqueN(training$interval),n_test_intervals=uniqueN(test$interval))]
+    folds[[i]] <- z
+  }
+  rolling <- rbindlist(folds,fill=TRUE)
+  setcolorder(rolling,c("test_from","test_to","model","converged","n_train","n_test","n_train_intervals","n_test_intervals","mae","rmse","mean_nb_logloss","observed_total","predicted_total","total_bias_percent","message"))
+  fwrite(rolling,file.path(OUT_DIR,"04_rolling_origin_validation.csv"),bom=TRUE)
+}
+if(RUN_DIAGNOSTICS) {
+  if(!requireNamespace("DHARMa",quietly=TRUE)) {
+    warning("未安装DHARMa，跳过残差诊断。请先执行install.packages('DHARMa')",call.=FALSE)
+  } else if(isTRUE(full_fits$M2$converged)) {
+    set.seed(20261201L)
+    sim <- DHARMa::simulateResiduals(fittedModel=full_fits$M2$model,n=DIAGNOSTIC_SIMULATIONS,plot=FALSE)
+    png(file.path(OUT_DIR,"05_M2_DHARMa.png"),width=1600,height=1000,res=160)
+    plot(sim)
+    dev.off()
+    tests <- list(uniformity=DHARMa::testUniformity(sim),dispersion=DHARMa::testDispersion(sim),zero_inflation=DHARMa::testZeroInflation(sim))
+    summary_tests <- rbindlist(lapply(names(tests),function(name){x <- tests[[name]];data.table(test=name,statistic=if(is.null(x$statistic)) NA_real_ else unname(x$statistic[1]),p_value=x$p.value,method=x$method)}),fill=TRUE)
+    try({grouped <- DHARMa::recalculateResiduals(sim,group=factor(d$interval,levels=sort(unique(d$interval))));temporal <- DHARMa::testTemporalAutocorrelation(grouped,time=sort(unique(d$interval)),plot=FALSE);summary_tests <- rbind(summary_tests,data.table(test="time_group_autocorrelation",statistic=unname(temporal$statistic[1]),p_value=temporal$p.value,method=temporal$method),fill=TRUE)},silent=TRUE)
+    fwrite(summary_tests,file.path(OUT_DIR,"05_M2_DHARMa_tests.csv"),bom=TRUE)
+  }
+}
+messages <- c("M1W相比M1：普通水分异常的增量；M2相比M1W：供给加权异常的增量。","M1W_INT相比M1W：一般的种子×区间水分作用；M2_PLUS相比M1W_INT：控制一般交互后，供给加权异常的额外作用。","所有模型均使用同一71,669行、37个调查区间的共同样本；不可把行数当作独立气候重复。","AIC是样本内比较，不应替代时间验证。负二项模拟残差可检查离散、零值等拟合问题。","时间验证仅在已知收集器上进行，模型预测保留已学得的站点随机截距；这是跨时间而不是跨站点泛化。","即使多个时间块预测改善，当前只有一次模拟重复。正式方法评价还要做更多生成情景与重复。","本次比较只检验统计代理是否提供额外预测信息，无法将首次记录前死亡与出苗分开。","M2_PLUS的两个交互指标可能高度相关；若收敛失败或系数不稳定，不能强行解释独立时序效应。","04_species_holdout_calibration.csv是2022年后各物种的同站点时间留出校准汇总。")
+writeLines(enc2utf8(messages),file.path(OUT_DIR,"README_STAGE3B.txt"),useBytes=TRUE)
+cat("输出目录：",normalizePath(OUT_DIR,winslash="/",mustWork=TRUE),"\n")
+print(comparison[,.(model,converged,AIC,delta_AIC,message)])
+if(!RUN_ROLLING_VALIDATION) cat("初步完成；需要多个时间块时，将RUN_ROLLING_VALIDATION改为TRUE重新运行。\n")
+”。
+
+现在，我正常运行了以上代码，并得到输出的结果。
+“> if(RUN_ROLLING_VALIDATION) {
++   folds <- vector("list",nrow(VALIDATION_BLOCKS))
++   for(i in seq_len(nrow(VALIDATION_BLOCKS))) {
++     from <- VALIDATION_BLOCKS$start[i]
++     to <- VALIDATION_BLOCKS$end[i]
++     training <- d[year_end<from]
++     test <- d[year_end>=from & year_end<=to]
++     need(nrow(training)>0 && nrow(test)>0 && uniqueN(training$interval)>=8L,"验证块的训练集或测试集不足")
++     message("时间验证块：",from,"-",to)
++     z <- rbindlist(lapply(model_names,function(name){message("验证拟合：",name);predict_score(name,training,test)}),fill=TRUE)
++     z[,`:=`(test_from=from,test_to=to,n_train=nrow(training),n_test=nrow(test),n_train_intervals=uniqueN(training$interval),n_test_intervals=uniqueN(test$interval))]
++     folds[[i]] <- z
++   }
++   rolling <- rbindlist(folds,fill=TRUE)
++   setcolorder(rolling,c("test_from","test_to","model","converged","n_train","n_test","n_train_intervals","n_test_intervals","mae","rmse","mean_nb_logloss","observed_total","predicted_total","total_bias_percent","message"))
++   fwrite(rolling,file.path(OUT_DIR,"04_rolling_origin_validation.csv"),bom=TRUE)
++ }
+时间验证块：2019-2020
+验证拟合：M1
+验证拟合：M1W
+验证拟合：M1W_INT
+验证拟合：M2
+验证拟合：M2_PLUS
+时间验证块：2022-2023
+验证拟合：M1
+验证拟合：M1W
+验证拟合：M1W_INT
+验证拟合：M2
+验证拟合：M2_PLUS
+时间验证块：2024-2025
+验证拟合：M1
+验证拟合：M1W
+验证拟合：M1W_INT
+验证拟合：M2
+验证拟合：M2_PLUS
+> if(RUN_DIAGNOSTICS) {
++   if(!requireNamespace("DHARMa",quietly=TRUE)) {
++     warning("未安装DHARMa，跳过残差诊断。请先执行install.packages('DHARMa')",call.=FALSE)
++   } else if(isTRUE(full_fits$M2$converged)) {
++     set.seed(20261201L)
++     sim <- DHARMa::simulateResiduals(fittedModel=full_fits$M2$model,n=DIAGNOSTIC_SIMULATIONS,plot=FALSE)
++     png(file.path(OUT_DIR,"05_M2_DHARMa.png"),width=1600,height=1000,res=160)
++     plot(sim)
++     dev.off()
++     tests <- list(uniformity=DHARMa::testUniformity(sim),dispersion=DHARMa::testDispersion(sim),zero_inflation=DHARMa::testZeroInflation(sim))
++     summary_tests <- rbindlist(lapply(names(tests),function(name){x <- tests[[name]];data.table(test=name,statistic=if(is.null(x$statistic)) NA_real_ else unname(x$statistic[1]),p_value=x$p.value,method=x$method)}),fill=TRUE)
++     try({grouped <- DHARMa::recalculateResiduals(sim,group=factor(d$interval,levels=sort(unique(d$interval))));temporal <- DHARMa::testTemporalAutocorrelation(grouped,time=sort(unique(d$interval)),plot=FALSE);summary_tests <- rbind(summary_tests,data.table(test="time_group_autocorrelation",statistic=unname(temporal$statistic[1]),p_value=temporal$p.value,method=temporal$method),fill=TRUE)},silent=TRUE)
++     fwrite(summary_tests,file.path(OUT_DIR,"05_M2_DHARMa_tests.csv"),bom=TRUE)
++   }
++ }
+DHARMa:testOutliers with type = binomial may have inflated Type I error rates for integer-valued distributions. To get a more exact result, it is recommended to re-run testOutliers with type = 'bootstrap'. See ?testOutliers for details
+plotResiduals() for datasets larger than 10,000 displays a spline instead of quantile regression lines for the sake of speed. To switch back to quantile regression lines, use the argument quantreg = T and have in mind that the function may take a while to compute and display the lines.
+DHARMa:testOutliers with type = binomial may have inflated Type I error rates for integer-valued distributions. To get a more exact result, it is recommended to re-run testOutliers with type = 'bootstrap'. See ?testOutliers for details
+DHARMa:testOutliers with type = binomial may have inflated Type I error rates for integer-valued distributions. To get a more exact result, it is recommended to re-run testOutliers with type = 'bootstrap'. See ?testOutliers for details
+
+> cat("输出目录：",normalizePath(OUT_DIR,winslash="/",mustWork=TRUE),"\n")
+输出目录： B:/423/数据/8_数据处理/SIMULATED_13species_V2_20261130/rep_001/match_density/PAPER_STAGE3B 
+> print(comparison[,.(model,converged,AIC,delta_AIC,message)])
+     model converged      AIC  delta_AIC message
+    <char>    <lgcl>    <num>      <num>  <char>
+1:      M1      TRUE 30044.41 288.228855        
+2:     M1W      TRUE 29802.54  46.366236        
+3: M1W_INT      TRUE 29764.37   8.198048        
+4:      M2      TRUE 29756.18   0.000000        
+5: M2_PLUS      TRUE 29758.09   1.917014  
+”。
+
+
+01_nested_model_comparison.csv	一般水分与时间匹配各自的模型增益：
+“model	converged	AIC	logLik	message	delta_AIC
+M1	TRUE	30044.4054	-15002.2027		288.2288553
+M1W	TRUE	29802.54278	-14880.27139		46.3662364
+M1W_INT	TRUE	29764.37459	-14860.1873		8.198047773
+M2	TRUE	29756.17655	-14856.08827		0
+M2_PLUS	TRUE	29758.09356	-14856.04678		1.917013731
+”；
+
+02_nested_model_coefficients.csv	主要变量方向、估计值和不确定性
+“model	term	estimate	std_error	z_value	p_value	converged
+M1	(Intercept)	-4.301443694	0.048248338	-89.15216381	0	TRUE
+M1	speciesALPIJA	-2.263027771	0.209544535	-10.79974607	3.45E-27	TRUE
+M1	speciesAPORYU	-1.635548763	0.10062219	-16.25435459	2.08E-59	TRUE
+M1	speciesBLASCO	-0.645265804	0.066855483	-9.651651237	4.84E-22	TRUE
+M1	speciesCALASA	0.291439486	0.056600707	5.149043253	2.62E-07	TRUE
+M1	speciesCASTCH	-4.028923078	0.226286788	-17.80449979	6.52E-71	TRUE
+M1	speciesCRYPCH	-2.446871901	0.145937737	-16.76654679	4.29E-63	TRUE
+M1	speciesCRYPCO	0.87488449	0.052252108	16.74352519	6.31E-63	TRUE
+M1	speciesMACHCI	-0.251080773	0.064255626	-3.907529782	9.32E-05	TRUE
+M1	speciesMEMELI	-0.905319807	0.07006355	-12.92140927	3.41E-38	TRUE
+M1	speciesORMOGL	-0.430519415	0.069112963	-6.229213696	4.69E-10	TRUE
+M1	speciesSYZYAC	-0.430607606	0.0629817	-6.837027379	8.09E-12	TRUE
+M1	speciesSYZYRE	-0.655472529	0.075127156	-8.724841502	2.67E-18	TRUE
+M1	season_sin	0.057593777	0.029951757	1.922884757	0.054494525	TRUE
+M1	season_cos	-0.374473887	0.026780084	-13.98329746	1.97E-44	TRUE
+M1	log_interval_relative	-0.046178095	0.055128649	-0.837642423	0.402231559	TRUE
+M1	year_trend	-0.054787918	0.019771696	-2.771027757	0.005587966	TRUE
+M1	log_seed_short	0.996063704	0.016869379	59.04566542	0	TRUE
+M1W	(Intercept)	-4.504031638	0.049765422	-90.50524277	0	TRUE
+M1W	speciesALPIJA	-2.220391662	0.209468959	-10.60009879	2.98E-26	TRUE
+M1W	speciesAPORYU	-1.616131497	0.10020839	-16.12770644	1.63E-58	TRUE
+M1W	speciesBLASCO	-0.60474488	0.066432415	-9.103159704	8.77E-20	TRUE
+M1W	speciesCALASA	0.332713701	0.056309756	5.908633321	3.45E-09	TRUE
+M1W	speciesCASTCH	-4.010615147	0.226065376	-17.74095272	2.02E-70	TRUE
+M1W	speciesCRYPCH	-2.459183398	0.145775063	-16.86971252	7.52E-64	TRUE
+M1W	speciesCRYPCO	0.900949313	0.051687315	17.43076267	4.82E-68	TRUE
+M1W	speciesMACHCI	-0.203539927	0.063725545	-3.194008401	0.00140312	TRUE
+M1W	speciesMEMELI	-0.886897832	0.069644178	-12.73470165	3.79E-37	TRUE
+M1W	speciesORMOGL	-0.365249935	0.068841769	-5.305644248	1.12E-07	TRUE
+M1W	speciesSYZYAC	-0.403720252	0.062298782	-6.480387608	9.15E-11	TRUE
+M1W	speciesSYZYRE	-0.623594556	0.074802637	-8.336531675	7.65E-17	TRUE
+M1W	season_sin	0.093273881	0.030789445	3.029410901	0.002450312	TRUE
+M1W	season_cos	-0.501797356	0.027262219	-18.40632865	1.17E-75	TRUE
+M1W	log_interval_relative	0.187007575	0.052786193	3.542736546	0.000395998	TRUE
+M1W	year_trend	0.114921753	0.022273834	5.159495908	2.48E-07	TRUE
+M1W	log_seed_short	1.011493315	0.016763409	60.33935524	0	TRUE
+M1W	water_anomaly_mean	0.506712772	0.031809018	15.92984647	3.93E-57	TRUE
+M1W_INT	(Intercept)	-4.51508827	0.049743565	-90.76728348	0	TRUE
+M1W_INT	speciesALPIJA	-2.191001498	0.209575391	-10.45447886	1.40E-25	TRUE
+M1W_INT	speciesAPORYU	-1.613664161	0.100312899	-16.08630765	3.18E-58	TRUE
+M1W_INT	speciesBLASCO	-0.586777557	0.066504862	-8.823077533	1.11E-18	TRUE
+M1W_INT	speciesCALASA	0.348702306	0.056426716	6.179737775	6.42E-10	TRUE
+M1W_INT	speciesCASTCH	-3.999653658	0.22604729	-17.69388016	4.67E-70	TRUE
+M1W_INT	speciesCRYPCH	-2.445073089	0.145821597	-16.76756493	4.21E-63	TRUE
+M1W_INT	speciesCRYPCO	0.926011244	0.051880812	17.84881939	2.95E-71	TRUE
+M1W_INT	speciesMACHCI	-0.159301006	0.063994582	-2.489288974	0.012799888	TRUE
+M1W_INT	speciesMEMELI	-0.877651435	0.069676583	-12.59607456	2.22E-36	TRUE
+M1W_INT	speciesORMOGL	-0.345508242	0.068980348	-5.008792415	5.48E-07	TRUE
+M1W_INT	speciesSYZYAC	-0.391216213	0.062307182	-6.278830136	3.41E-10	TRUE
+M1W_INT	speciesSYZYRE	-0.606828783	0.074870972	-8.104994008	5.27E-16	TRUE
+M1W_INT	season_sin	0.10209582	0.030782293	3.316706186	0.000910854	TRUE
+M1W_INT	season_cos	-0.492059425	0.027262696	-18.04881738	8.06E-73	TRUE
+M1W_INT	log_interval_relative	0.182537699	0.05283759	3.454693859	0.000550918	TRUE
+M1W_INT	year_trend	0.100049548	0.022382517	4.469986522	7.82E-06	TRUE
+M1W_INT	log_seed_short	1.02996158	0.01693656	60.81291362	0	TRUE
+M1W_INT	water_anomaly_mean	0.308408265	0.045164491	6.828556123	8.58E-12	TRUE
+M1W_INT	seed_x_interval_water	0.127294912	0.020248839	6.28652904	3.25E-10	TRUE
+M2	(Intercept)	-4.517301928	0.049841192	-90.63390625	0	TRUE
+M2	speciesALPIJA	-2.184538526	0.209591766	-10.42282607	1.95E-25	TRUE
+M2	speciesAPORYU	-1.596552518	0.100325893	-15.91366373	5.09E-57	TRUE
+M2	speciesBLASCO	-0.57384002	0.066633626	-8.611868464	7.19E-18	TRUE
+M2	speciesCALASA	0.355435568	0.056487065	6.2923356	3.13E-10	TRUE
+M2	speciesCASTCH	-3.995374749	0.226042791	-17.67530265	6.50E-70	TRUE
+M2	speciesCRYPCH	-2.438708939	0.145835822	-16.72229019	9.02E-63	TRUE
+M2	speciesCRYPCO	0.933409967	0.05199206	17.95293279	4.55E-72	TRUE
+M2	speciesMACHCI	-0.146795734	0.064114033	-2.289603828	0.022044293	TRUE
+M2	speciesMEMELI	-0.876561702	0.069699373	-12.57632114	2.85E-36	TRUE
+M2	speciesORMOGL	-0.342384121	0.069006571	-4.961616176	6.99E-07	TRUE
+M2	speciesSYZYAC	-0.376722635	0.062409123	-6.0363392	1.58E-09	TRUE
+M2	speciesSYZYRE	-0.596069311	0.074957463	-7.952100934	1.83E-15	TRUE
+M2	season_sin	0.092725871	0.030774414	3.013083275	0.002586079	TRUE
+M2	season_cos	-0.49072145	0.027278243	-17.98948192	2.36E-72	TRUE
+M2	log_interval_relative	0.167080485	0.053089587	3.147142287	0.001648747	TRUE
+M2	year_trend	0.102775167	0.022272686	4.614403859	3.94E-06	TRUE
+M2	log_seed_short	1.026719794	0.016819204	61.04449316	0	TRUE
+M2	water_anomaly_mean	0.314957522	0.042460478	7.417663063	1.19E-13	TRUE
+M2	match_anomaly_x_logseed	0.119667203	0.017323151	6.907935254	4.92E-12	TRUE
+M2_PLUS	(Intercept)	-4.5173733	0.049834248	-90.64796736	0	TRUE
+M2_PLUS	speciesALPIJA	-2.184581314	0.209593233	-10.42295727	1.95E-25	TRUE
+M2_PLUS	speciesAPORYU	-1.597822743	0.100433161	-15.90931456	5.46E-57	TRUE
+M2_PLUS	speciesBLASCO	-0.574524255	0.066674571	-8.616842121	6.88E-18	TRUE
+M2_PLUS	speciesCALASA	0.355171277	0.056493707	6.286917567	3.24E-10	TRUE
+M2_PLUS	speciesCASTCH	-3.995514655	0.226041996	-17.67598381	6.42E-70	TRUE
+M2_PLUS	speciesCRYPCH	-2.438952832	0.145840185	-16.72346232	8.84E-63	TRUE
+M2_PLUS	speciesCRYPCO	0.933277239	0.051991426	17.95059902	4.75E-72	TRUE
+M2_PLUS	speciesMACHCI	-0.147006741	0.064118115	-2.292748953	0.021862462	TRUE
+M2_PLUS	speciesMEMELI	-0.876481247	0.069699092	-12.57521764	2.89E-36	TRUE
+M2_PLUS	speciesORMOGL	-0.342250566	0.069008036	-4.959575541	7.06E-07	TRUE
+M2_PLUS	speciesSYZYAC	-0.377659164	0.062496305	-6.042903904	1.51E-09	TRUE
+M2_PLUS	speciesSYZYRE	-0.59664775	0.07498293	-7.957114348	1.76E-15	TRUE
+M2_PLUS	season_sin	0.09357694	0.030911857	3.027218312	0.002468156	TRUE
+M2_PLUS	season_cos	-0.490664384	0.027277526	-17.98786243	2.43E-72	TRUE
+M2_PLUS	log_interval_relative	0.168281182	0.053241523	3.16071315	0.001573834	TRUE
+M2_PLUS	year_trend	0.102230897	0.022355551	4.572953591	4.81E-06	TRUE
+M2_PLUS	log_seed_short	1.027378531	0.016973128	60.52970964	0	TRUE
+M2_PLUS	water_anomaly_mean	0.310557203	0.045158843	6.876996505	6.11E-12	TRUE
+M2_PLUS	seed_x_interval_water	0.012794207	0.044481909	0.287627196	0.773632125	TRUE
+M2_PLUS	match_anomaly_x_logseed	0.109897912	0.038107828	2.883867098	0.003928245	TRUE
+”；
+
+03_predictor_correlations.csv	普通水分交互和时间匹配指标是否高度相关
+“variable	log_seed_short	water_anomaly_mean	seed_x_interval_water	match_anomaly_x_logseed
+log_seed_short	1	-0.144782519	-0.286946422	-0.250383137
+water_anomaly_mean	-0.144782519	1	0.567563037	0.527168499
+seed_x_interval_water	-0.286946422	0.567563037	1	0.933603839
+match_anomaly_x_logseed	-0.250383137	0.527168499	0.933603839	1
+”；
+
+04_species_holdout_calibration.csv	哪些物种真正获得预测改善
+“model	species	n_rows	observed_total	predicted_total	bias_percent	MAE	RMSE
+M1	AIDICA	1192	350	444.2068868	26.91625336	0.42481316	0.578776602
+M1	CRYPCO	1192	442	213.8751034	-51.61196755	0.39199523	0.749262615
+M1	CALASA	1192	108	122.0579419	13.01661283	0.166313436	0.297758905
+M1	MACHCI	1192	156	103.1741682	-33.86271267	0.150664201	0.437565157
+M1	ORMOGL	1192	45	51.40076122	14.22391381	0.074115975	0.211151968
+M1	SYZYAC	1192	73	75.11649865	2.899313225	0.108038851	0.273045299
+M1	ALPIJA	1192	7	3.735490523	-46.63584968	0.008968055	0.076449876
+M1	BLASCO	1192	83	69.93794036	-15.73742125	0.11586492	0.26742164
+M1	MEMELI	1192	63	73.96827226	17.40995596	0.101390097	0.238832629
+M1	SYZYRE	1192	61	55.77016325	-8.573502866	0.087734587	0.224110477
+M1	APORYU	1192	17	22.68877429	33.46337818	0.031239347	0.115637771
+M1	CRYPCH	1192	17	15.11477428	-11.08956308	0.026090899	0.117530811
+M1	CASTCH	1192	8	8.217724387	2.721554833	0.013455798	0.09158725
+M2	AIDICA	1192	350	437.5505224	25.01443498	0.422064654	0.569873928
+M2	CRYPCO	1192	442	248.6124566	-43.75283788	0.393998123	0.726963731
+M2	CALASA	1192	108	141.1656676	30.70895153	0.177459677	0.300443554
+M2	MACHCI	1192	156	116.4536848	-25.35020206	0.158210935	0.439514335
+M2	ORMOGL	1192	45	60.27294813	33.93988473	0.080632286	0.210347959
+M2	SYZYAC	1192	73	87.42489129	19.76012505	0.115090741	0.27095761
+M2	ALPIJA	1192	7	4.598510383	-34.30699453	0.009681342	0.076419847
+M2	BLASCO	1192	83	80.46715382	-3.051621903	0.12201597	0.266338439
+M2	MEMELI	1192	63	82.70079422	31.27110194	0.106649511	0.239866103
+M2	SYZYRE	1192	61	61.31189696	0.511306493	0.090874713	0.220999979
+M2	APORYU	1192	17	24.87260155	46.30942089	0.032858111	0.11525465
+M2	CRYPCH	1192	17	16.36272112	-3.74869931	0.027026225	0.117449474
+M2	CASTCH	1192	8	7.131806869	-10.85241413	0.012573563	0.091413405
+M2_PLUS	AIDICA	1192	350	440.8230417	25.94944048	0.422929138	0.571463397
+M2_PLUS	CRYPCO	1192	442	248.8587622	-43.69711263	0.393558455	0.726142639
+M2_PLUS	CALASA	1192	108	141.4084765	30.93377457	0.177463876	0.300454258
+M2_PLUS	MACHCI	1192	156	116.3397332	-25.42324793	0.158187498	0.439994134
+M2_PLUS	ORMOGL	1192	45	60.25541325	33.90091833	0.080559295	0.210266794
+M2_PLUS	SYZYAC	1192	73	87.68402493	20.11510264	0.115180199	0.270944727
+M2_PLUS	ALPIJA	1192	7	4.575794878	-34.63150175	0.009662471	0.076420078
+M2_PLUS	BLASCO	1192	83	80.73906299	-2.724020494	0.122065093	0.266253226
+M2_PLUS	MEMELI	1192	63	82.91401835	31.60955294	0.106706911	0.239951191
+M2_PLUS	SYZYRE	1192	61	61.30534111	0.500559194	0.090831329	0.220920333
+M2_PLUS	APORYU	1192	17	24.80690601	45.92297653	0.032809429	0.115231798
+M2_PLUS	CRYPCH	1192	17	16.5048867	-2.912431198	0.027127504	0.117439339
+M2_PLUS	CASTCH	1192	8	7.171169297	-10.36038379	0.012605729	0.0914204
+”；
+
+05_M2_DHARMa_tests.csv	模型残差、离散及零值拟合情况
+“test	statistic	p_value	method
+uniformity	0.00225511	0.859323028	Asymptotic one-sample Kolmogorov-Smirnov test
+dispersion	0.978552848	0.386666667	DHARMa nonparametric dispersion test via sd of residuals fitted vs. simulated
+zero_inflation	1.000060607	0.986666667	DHARMa zero-inflation test via comparison to expected zeros with simulation under H0 = fitted model
+time_group_autocorrelation	1.350234769	0.040577983	Durbin-Watson test
+”；
+
+04_rolling_origin_validation.csv	启用多个时间块验证后生成，检验预测改善的稳定性：
+
+“test_from	test_to	model	converged	n_train	n_test	n_train_intervals	n_test_intervals	mae	rmse	mean_nb_logloss	observed_total	predicted_total	total_bias_percent	message
+2019	2020	M1	TRUE	42614	7748	22	4	0.134401373	0.339554737	0.237706852	772	832.2052685	7.798609909	
+2019	2020	M1W	TRUE	42614	7748	22	4	0.123703346	0.331772228	0.238333476	772	715.5752157	-7.308909886	
+2019	2020	M1W_INT	TRUE	42614	7748	22	4	0.124252395	0.330897873	0.23804148	772	702.3918028	-9.016605854	
+2019	2020	M2	TRUE	42614	7748	22	4	0.125075674	0.331403012	0.237799133	772	718.936543	-6.873504791	
+2019	2020	M2_PLUS	TRUE	42614	7748	22	4	0.125881147	0.332732745	0.237808181	772	741.1671004	-3.993898916	
+2022	2023	M1	TRUE	56173	7748	29	4	0.123790952	0.326421539	0.217099271	666	694.0374528	4.209827748	
+2022	2023	M1W	TRUE	56173	7748	29	4	0.124816412	0.320411133	0.215499798	666	725.902564	8.994378984	
+2022	2023	M1W_INT	TRUE	56173	7748	29	4	0.125377283	0.319265246	0.215331382	666	710.9543613	6.749904101	
+2022	2023	M2	TRUE	56173	7748	29	4	0.125834049	0.319560072	0.215314612	666	723.7076024	8.664805165	
+2022	2023	M2_PLUS	TRUE	56173	7748	29	4	0.125911877	0.319782584	0.21534078	666	727.4855511	9.232064724	
+2024	2025	M1	TRUE	63921	7748	33	4	0.136212655	0.352769288	0.269109932	764	564.1633728	-26.1566266	
+2024	2025	M1W	TRUE	63921	7748	33	4	0.139287514	0.348995143	0.266362429	764	628.1151762	-17.7859717	
+2024	2025	M1W_INT	TRUE	63921	7748	33	4	0.140154993	0.350292344	0.265388741	764	625.2866097	-18.15620292	
+2024	2025	M2	TRUE	63921	7748	33	4	0.140137223	0.350881266	0.265331451	764	622.6956447	-18.49533447	
+2024	2025	M2_PLUS	TRUE	63921	7748	33	4	0.14011937	0.350899209	0.265348819	764	622.5487515	-18.51456132	
+”。
+
+

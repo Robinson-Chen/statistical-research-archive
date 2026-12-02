@@ -1,0 +1,5 @@
+﻿test,statistic,p_value,method
+uniformity,0.00225511007831847,0.859323028125403,Asymptotic one-sample Kolmogorov-Smirnov test
+dispersion,0.978552847979332,0.386666666666667,DHARMa nonparametric dispersion test via sd of residuals fitted vs. simulated
+zero_inflation,1.00006060703291,0.986666666666667,DHARMa zero-inflation test via comparison to expected zeros with simulation under H0 = fitted model
+time_group_autocorrelation,1.3502347694705,0.0405779828364344,Durbin-Watson test
