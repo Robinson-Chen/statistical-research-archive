@@ -1,0 +1,13 @@
+﻿model,test,p_value,error
+CS,uniformity,0.895276923941235,""
+CS,dispersion,0.506666666666667,""
+CS,zero_inflation,0.84,""
+CS,time_autocorrelation_grouped_by_interval,0.0990809185743761,""
+CL,uniformity,0.684076514282951,""
+CL,dispersion,0.96,""
+CL,zero_inflation,0.653333333333333,""
+CL,time_autocorrelation_grouped_by_interval,0.143375921616971,""
+CW,uniformity,0.993105089791128,""
+CW,dispersion,0.373333333333333,""
+CW,zero_inflation,0.56,""
+CW,time_autocorrelation_grouped_by_interval,0.307173860000187,""

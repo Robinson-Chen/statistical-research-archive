@@ -1,0 +1,381 @@
+"## 第三阶段 stage 3E 检验 ##########
+
+#验证稳健性
+
+rm(list = ls())
+setwd("B:/423/数据/8_数据处理/13个物种模拟数据/")
+
+
+options(stringsAsFactors=FALSE)
+DATA_DIR <- "B:/423/数据/8_数据处理/"
+MASTER_SEED <- 20261130L
+REPLICATE <- 1L
+SCENARIO <- "match_density"
+USE_SPECIES_PERIOD_RE <- TRUE
+RUN_DHARMA <- TRUE
+N_SIM <- 150L
+DIAGNOSTIC_MODELS <- c("CS","CL","CW")
+RUN_DIR <- file.path(DATA_DIR,paste0("SIMULATED_13species_V2_",MASTER_SEED),sprintf("rep_%03d",REPLICATE),SCENARIO)
+STAGE3C_DIR <- file.path(RUN_DIR,if(USE_SPECIES_PERIOD_RE) "PAPER_STAGE3C_FIXED" else "PAPER_STAGE3C_FIXED_simpleRE")
+STAGE3D_DIR <- file.path(RUN_DIR,"PAPER_STAGE3D_AUDIT")
+OUT_DIR <- file.path(RUN_DIR,"PAPER_STAGE3E_CHECKS")
+need <- function(ok,msg) if(!isTRUE(ok)) stop(msg,call.=FALSE)
+need(requireNamespace("data.table",quietly=TRUE),"请安装data.table包。")
+need(requireNamespace("glmmTMB",quietly=TRUE),"请安装glmmTMB包。")
+if(RUN_DHARMA) need(requireNamespace("DHARMa",quietly=TRUE),"请安装DHARMa包，或暂设RUN_DHARMA=FALSE。")
+read_csv <- function(path) {need(file.exists(path),paste("文件不存在：",path));data.table::fread(path,encoding="UTF-8",showProgress=FALSE)}
+write_csv <- function(x,name) data.table::fwrite(as.data.frame(x),file.path(OUT_DIR,name),bom=TRUE,na="")
+need(file.exists(file.path(STAGE3C_DIR,"MODEL_FITS.rds")),"未找到MODEL_FITS.rds，请核对STAGE3C_DIR。")
+need(file.exists(file.path(STAGE3D_DIR,"03_paired_fold_logloss.csv")),"未找到第三阶段D的配对验证结果。")
+need(file.exists(file.path(STAGE3D_DIR,"01_rolling_results_with_errors.csv")),"未找到滚动验证结果。")
+need(file.exists(file.path(RUN_DIR,"PAPER_STAGE2","04_station_recruit_common.csv")),"未找到共同窗口分析表。")
+dir.create(OUT_DIR,recursive=TRUE,showWarnings=FALSE)
+fits <- readRDS(file.path(STAGE3C_DIR,"MODEL_FITS.rds"))
+need(all(c("C0","CS","CL","CW","CI","CT") %in% names(fits)),"缺少一个或多个模型。")
+common <- read_csv(file.path(RUN_DIR,"PAPER_STAGE2","04_station_recruit_common.csv"))
+paired <- read_csv(file.path(STAGE3D_DIR,"03_paired_fold_logloss.csv"))
+rolling <- read_csv(file.path(STAGE3D_DIR,"01_rolling_results_with_errors.csv"))
+need(all(c("species","interval","first_record_count") %in% names(common)),"共同样本字段不完整。")
+need(all(c("target","baseline","test_from","test_to","mean_delta_loss") %in% names(paired)),"配对验证字段不完整。")
+need(all(c("model","test_from","test_to","prediction_ok","bias_percent","mean_nb_logloss") %in% names(rolling)),"滚动验证字段不完整。")
+formulas <- data.table::rbindlist(lapply(names(fits),function(m){f <- fits[[m]]$model;if(is.null(f)) return(data.table::data.table(model=m,converged=FALSE,formula=NA_character_));ok <- isTRUE(f$fit$convergence==0L) && isTRUE(f$sdr$pdHess);data.table::data.table(model=m,converged=ok,formula=paste(deparse(stats::formula(f),width.cutoff=500L),collapse=" "))}),fill=TRUE)
+write_csv(formulas,"01_model_formulas.csv")
+fold <- paired[,.(n_folds=.N,n_better=sum(mean_delta_loss<0),n_worse=sum(mean_delta_loss>0),mean_delta_loss=mean(mean_delta_loss),min_delta_loss=min(mean_delta_loss),max_delta_loss=max(mean_delta_loss)),by=.(target,baseline)][order(target,baseline)]
+fold[,direction_consistent:=n_better==n_folds | n_worse==n_folds]
+write_csv(fold,"02_fold_direction_consistency.csv")
+leave_one <- data.table::rbindlist(lapply(seq_len(nrow(paired)),function(i){z<-paired[i];others<-paired[target==z$target & baseline==z$baseline & !(test_from==z$test_from & test_to==z$test_to)];data.table::data.table(target=z$target,baseline=z$baseline,omitted_test_from=z$test_from,omitted_test_to=z$test_to,n_remaining=nrow(others),remaining_mean_delta=if(nrow(others)>0) mean(others$mean_delta_loss) else NA_real_)}),fill=TRUE)
+write_csv(leave_one,"03_leave_one_fold_out_differences.csv")
+roll <- rolling[,.(model,test_from,test_to,converged,prediction_ok,rows,observed_total,predicted_total,mean_nb_logloss,bias_percent)]
+write_csv(roll,"04_rolling_calibration.csv")
+calibration <- list()
+for(m in names(fits)){
+  f <- fits[[m]]$model
+  if(is.null(f)) next
+  if(!(isTRUE(f$fit$convergence==0L) && isTRUE(f$sdr$pdHess))) next
+  yhat <- tryCatch(as.numeric(stats::fitted(f)),error=function(e) numeric())
+  if(length(yhat)!=nrow(common) || any(!is.finite(yhat))) next
+  tmp <- data.table::data.table(model=m,species=as.character(common$species),observed=as.numeric(common$first_record_count),fitted=yhat)
+  calibration[[m]] <- tmp[,.(n_rows=.N,observed_total=sum(observed),fitted_total=sum(fitted),zero_fraction=mean(observed==0)),by=.(model,species)]
+}
+if(length(calibration)){
+  cal <- data.table::rbindlist(calibration,use.names=TRUE,fill=TRUE)
+  cal[,bias_percent:=ifelse(observed_total>0,100*(fitted_total-observed_total)/observed_total,NA_real_)]
+  write_csv(cal,"05_IN_SAMPLE_species_calibration_NOT_CV.csv")
+}
+if(file.exists(file.path(STAGE3D_DIR,"05_random_effect_variances.csv"))){
+  v <- read_csv(file.path(STAGE3D_DIR,"05_random_effect_variances.csv"))
+  if(all(c("model","group","variance") %in% names(v))){v[,near_boundary:=variance<1e-6];write_csv(v,"06_random_effect_boundary_flags.csv")}
+}
+if(RUN_DHARMA){
+  diagnostics <- list()
+  for(m in DIAGNOSTIC_MODELS){
+    f <- fits[[m]]$model
+    if(is.null(f) || !(isTRUE(f$fit$convergence==0L) && isTRUE(f$sdr$pdHess))){diagnostics[[m]]<-data.table::data.table(model=m,test="fit_not_usable",p_value=NA_real_,error="模型未收敛或不存在");next}
+    message("正在诊断：",m)
+    set.seed(20261201L)
+    s <- tryCatch(DHARMa::simulateResiduals(fittedModel=f,n=N_SIM,plot=FALSE),error=function(e)e)
+    if(inherits(s,"error")){diagnostics[[m]]<-data.table::data.table(model=m,test="simulation_error",p_value=NA_real_,error=conditionMessage(s));next}
+    test_funs <- list(uniformity=DHARMa::testUniformity,dispersion=DHARMa::testDispersion,zero_inflation=DHARMa::testZeroInflation)
+    out <- data.table::rbindlist(lapply(names(test_funs),function(nm){p <- tryCatch(as.numeric(test_funs[[nm]](s)$p.value),error=function(e) NA_real_);data.table::data.table(model=m,test=nm,p_value=p,error="")}),fill=TRUE)
+    group <- factor(common$interval,levels=sort(unique(common$interval)))
+    autocorr <- tryCatch({sa<-DHARMa::recalculateResiduals(s,group=group);as.numeric(DHARMa::testTemporalAutocorrelation(sa,time=sort(unique(common$interval)),plot=FALSE)$p.value)},error=function(e) NA_real_)
+    out <- data.table::rbindlist(list(out,data.table::data.table(model=m,test="time_autocorrelation_grouped_by_interval",p_value=autocorr,error="")),fill=TRUE)
+    diagnostics[[m]] <- out
+    grDevices::png(file.path(OUT_DIR,paste0("07_DHARMa_",m,".png")),width=1300,height=950,res=145)
+    plot(s)
+    grDevices::dev.off()
+    rm(s)
+    invisible(gc(FALSE))
+  }
+  if(length(diagnostics)) write_csv(data.table::rbindlist(diagnostics,use.names=TRUE,fill=TRUE),"07_DHARMa_tests.csv")
+}
+writeLines(c("第三阶段E：核对实际模型公式、滚动预测稳定性、物种内样本拟合及残差诊断。","负二项对数损失之差：target-baseline，负值表示target预测更好。","独立验证块仅3组，折内的多个调查区间不等同于独立的验证重复。","C0在2024—2025年未收敛，CS与C0的汇总比较只有前两折；不可与3折比较混为一谈。","05_IN_SAMPLE文件使用全样本拟合值，仅用于诊断，绝不能当作时间外推验证。","07_DHARMa的整体残差检验并不能代替逐物种、逐年份的预测校准检查。","模型结构需结合01_model_formulas.csv及Stage3C系数表核实解释变量。","SIMULATION_TRUTH文件未被用于任何模型拟合；科学假说仍需多情景和多重复验证。"),file.path(OUT_DIR,"README_STAGE3E.txt"),useBytes=TRUE)
+cat("模型公式：\n")
+print(formulas)
+cat("时间块方向一致性（负值代表目标模型更好）：\n")
+print(fold)
+cat("输出目录：",normalizePath(OUT_DIR,winslash="/",mustWork=TRUE),"\n")
+"。
+
+我正常运行了以上R代码，并得到以下输出结果：
+
+
+“> if(RUN_DHARMA){
++   diagnostics <- list()
++   for(m in DIAGNOSTIC_MODELS){
++     f <- fits[[m]]$model
++     if(is.null(f) || !(isTRUE(f$fit$convergence==0L) && isTRUE(f$sdr$pdHess))){diagnostics[[m]]<-data.table::data.table(model=m,test="fit_not_usable",p_value=NA_real_,error="模型未收敛或不存在");next}
++     message("正在诊断：",m)
++     set.seed(20261201L)
++     s <- tryCatch(DHARMa::simulateResiduals(fittedModel=f,n=N_SIM,plot=FALSE),error=function(e)e)
++     if(inherits(s,"error")){diagnostics[[m]]<-data.table::data.table(model=m,test="simulation_error",p_value=NA_real_,error=conditionMessage(s));next}
++     test_funs <- list(uniformity=DHARMa::testUniformity,dispersion=DHARMa::testDispersion,zero_inflation=DHARMa::testZeroInflation)
++     out <- data.table::rbindlist(lapply(names(test_funs),function(nm){p <- tryCatch(as.numeric(test_funs[[nm]](s)$p.value),error=function(e) NA_real_);data.table::data.table(model=m,test=nm,p_value=p,error="")}),fill=TRUE)
++     group <- factor(common$interval,levels=sort(unique(common$interval)))
++     autocorr <- tryCatch({sa<-DHARMa::recalculateResiduals(s,group=group);as.numeric(DHARMa::testTemporalAutocorrelation(sa,time=sort(unique(common$interval)),plot=FALSE)$p.value)},error=function(e) NA_real_)
++     out <- data.table::rbindlist(list(out,data.table::data.table(model=m,test="time_autocorrelation_grouped_by_interval",p_value=autocorr,error="")),fill=TRUE)
++     diagnostics[[m]] <- out
++     grDevices::png(file.path(OUT_DIR,paste0("07_DHARMa_",m,".png")),width=1300,height=950,res=145)
++     plot(s)
++     grDevices::dev.off()
++     rm(s)
++     invisible(gc(FALSE))
++   }
++   if(length(diagnostics)) write_csv(data.table::rbindlist(diagnostics,use.names=TRUE,fill=TRUE),"07_DHARMa_tests.csv")
++ }
+正在诊断：CS
+plotResiduals() for datasets larger than 10,000 displays a spline instead of quantile regression lines for the sake of speed. To switch back to quantile regression lines, use the argument quantreg = T and have in mind that the function may take a while to compute and display the lines.
+正在诊断：CL
+plotResiduals() for datasets larger than 10,000 displays a spline instead of quantile regression lines for the sake of speed. To switch back to quantile regression lines, use the argument quantreg = T and have in mind that the function may take a while to compute and display the lines.
+正在诊断：CW
+plotResiduals() for datasets larger than 10,000 displays a spline instead of quantile regression lines for the sake of speed. To switch back to quantile regression lines, use the argument quantreg = T and have in mind that the function may take a while to compute and display the lines.
+”；
+
+
+“
+> print(formulas)
+    model converged
+   <char>    <lgcl>
+1:     C0      TRUE
+2:     CS      TRUE
+3:     CL      TRUE
+4:     CW      TRUE
+5:     CI      TRUE
+6:     CT      TRUE
+                                                                                                                                                                                                                                        formula
+                                                                                                                                                                                                                                         <char>
+1:                                                          first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period)
+2:                                                first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_short
+3:                                                 first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_long
+4:                                       first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_short + W30_bg
+5:                first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_short + W30_bg + ordinary_interaction
+6: first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_short + W30_bg + ordinary_interaction + timing_delta
+> cat("时间块方向一致性（负值代表目标模型更好）：\n")
+时间块方向一致性（负值代表目标模型更好）：
+> print(fold)
+   target baseline n_folds n_better n_worse mean_delta_loss min_delta_loss max_delta_loss direction_consistent
+   <char>   <char>   <int>    <int>   <int>           <num>          <num>          <num>               <lgcl>
+1:     CI       CW       3        2       1    1.187231e-04  -5.869786e-05   0.0004453367                FALSE
+2:     CL       CS       3        1       2    1.575254e-03  -5.606780e-03   0.0062546632                FALSE
+3:     CS       C0       2        2       0   -1.585887e-02  -1.608633e-02  -0.0156314163                 TRUE
+4:     CT       CI       3        1       2    7.111451e-05  -4.375755e-05   0.0002166624                FALSE
+5:     CT       CL       3        2       1   -3.694186e-03  -6.299539e-03   0.0014886939                FALSE
+6:     CW       CL       3        2       1   -3.884023e-03  -6.933712e-03   0.0015629210                FALSE
+7:     CW       CS       3        3       0   -2.308769e-03  -4.043859e-03  -0.0006790485                 TRUE
+> cat("输出目录：",normalizePath(OUT_DIR,winslash="/",mustWork=TRUE),"\n")
+输出目录： B:/423/数据/8_数据处理/SIMULATED_13species_V2_20261130/rep_001/match_density/PAPER_STAGE3E_CHECKS 
+”；
+
+
+01_model_formulas.csv：
+“
+model	converged	formula
+C0	TRUE	first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period)
+CS	TRUE	first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_short
+CL	TRUE	first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_long
+CW	TRUE	first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_short + W30_bg
+CI	TRUE	first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_short + W30_bg + ordinary_interaction
+CT	TRUE	first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_short + W30_bg + ordinary_interaction + timing_delta
+”；
+
+02_fold_direction_consistency.csv：
+“
+target	baseline	n_folds	n_better	n_worse	mean_delta_loss	min_delta_loss	max_delta_loss	direction_consistent
+CI	CW	3	2	1	0.000118723	-5.87E-05	0.000445337	FALSE
+CL	CS	3	1	2	0.001575254	-0.00560678	0.006254663	FALSE
+CS	C0	2	2	0	-0.015858872	-0.016086327	-0.015631416	TRUE
+CT	CI	3	1	2	7.11E-05	-4.38E-05	0.000216662	FALSE
+CT	CL	3	2	1	-0.003694186	-0.006299539	0.001488694	FALSE
+CW	CL	3	2	1	-0.003884023	-0.006933712	0.001562921	FALSE
+CW	CS	3	3	0	-0.002308769	-0.004043859	-0.000679048	TRUE
+”；
+
+
+03_leave_one_fold_out_differences.csv：
+“
+target	baseline	omitted_test_from	omitted_test_to	n_remaining	remaining_mean_delta
+CS	C0	2019	2020	1	-0.016086327
+CT	CI	2019	2020	2	-1.66E-06
+CT	CL	2019	2020	2	-0.002405422
+CW	CL	2019	2020	2	-0.002359179
+CL	CS	2019	2020	2	-0.00076445
+CW	CS	2019	2020	2	-0.00312363
+CI	CW	2019	2020	2	-4.46E-05
+CS	C0	2022	2023	1	-0.015631416
+CT	CI	2022	2023	2	8.65E-05
+CT	CL	2022	2023	2	-0.002391509
+CW	CL	2022	2023	2	-0.002685395
+CL	CS	2022	2023	2	0.000323941
+CW	CS	2022	2023	2	-0.002361454
+CI	CW	2022	2023	2	0.000207434
+CT	CI	2024	2025	2	0.000128551
+CT	CL	2024	2025	2	-0.006285626
+CW	CL	2024	2025	2	-0.006607496
+CL	CS	2024	2025	2	0.005166271
+CW	CS	2024	2025	2	-0.001441224
+CI	CW	2024	2025	2	0.000193319
+”；
+
+04_rolling_calibration.csv：
+“
+model	test_from	test_to	converged	prediction_ok	rows	observed_total	predicted_total	mean_nb_logloss	bias_percent
+C0	2019	2020	TRUE	TRUE	7748	772	655.3471745	0.256342447	-15.11046963
+CS	2019	2020	TRUE	TRUE	7748	772	729.8357892	0.240711031	-5.461685341
+CL	2019	2020	TRUE	TRUE	7748	772	1014.602867	0.246965694	31.42524183
+CW	2019	2020	TRUE	TRUE	7748	772	622.2343671	0.240031983	-19.39969338
+CI	2019	2020	TRUE	TRUE	7748	772	657.3159822	0.240477319	-14.85544272
+CT	2019	2020	TRUE	TRUE	7748	772	669.3394876	0.240693982	-13.29799384
+C0	2022	2023	TRUE	TRUE	7748	666	686.133543	0.237520812	3.023054507
+CS	2022	2023	TRUE	TRUE	7748	666	669.6442408	0.221434484	0.547183304
+CL	2022	2023	TRUE	TRUE	7748	666	718.0070616	0.225512363	7.808868106
+CW	2022	2023	TRUE	TRUE	7748	666	695.8971743	0.219231084	4.489065208
+CI	2022	2023	TRUE	TRUE	7748	666	706.1052265	0.219172386	6.021805782
+CT	2022	2023	TRUE	TRUE	7748	666	704.3016835	0.219212825	5.751003522
+C0	2024	2025	FALSE	FALSE	7748	764			
+CS	2024	2025	TRUE	TRUE	7748	764	529.5459129	0.273204049	-30.68770773
+CL	2024	2025	TRUE	TRUE	7748	764	559.4719122	0.267597268	-26.77069212
+CW	2024	2025	TRUE	TRUE	7748	764	591.5347936	0.26916019	-22.57397989
+CI	2024	2025	TRUE	TRUE	7748	764	594.8620649	0.26912972	-22.13847318
+CT	2024	2025	TRUE	TRUE	7748	764	598.698384	0.269085962	-21.63633717
+”；
+
+
+05_IN_SAMPLE_species_calibration_NOT_CV.csv：
+“
+model	species	n_rows	observed_total	fitted_total	zero_fraction	bias_percent
+C0	AIDICA	5513	1702	1700.827836	0.765100671	-0.068869823
+C0	CRYPCO	5513	924	920.7404363	0.875022674	-0.35276663
+C0	CALASA	5513	584	580.2758428	0.903682206	-0.637698152
+C0	MACHCI	5513	385	379.4171963	0.94449483	-1.450078895
+C0	ORMOGL	5513	304	297.8994889	0.95447125	-2.006747057
+C0	SYZYAC	5513	390	384.3373319	0.94141121	-1.451966171
+C0	ALPIJA	5513	24	17.98544293	0.995646653	-25.06065446
+C0	BLASCO	5513	310	304.191484	0.947397061	-1.873714824
+C0	MEMELI	5513	270	263.7911054	0.955015418	-2.299590604
+C0	SYZYRE	5513	238	231.4053812	0.96081988	-2.770848239
+C0	APORYU	5513	116	109.1392783	0.980954108	-5.914415257
+C0	CRYPCH	5513	50	42.751068	0.991111917	-14.49786401
+C0	CASTCH	5513	20	16.48986972	0.996553601	-17.55065139
+CS	AIDICA	5513	1702	1702.0164	0.765100671	0.000963575
+CS	CRYPCO	5513	924	921.1227118	0.875022674	-0.311394823
+CS	CALASA	5513	584	580.483199	0.903682206	-0.602191959
+CS	MACHCI	5513	385	379.1896179	0.94449483	-1.509190151
+CS	ORMOGL	5513	304	298.0879156	0.95447125	-1.944764607
+CS	SYZYAC	5513	390	384.0486908	0.94141121	-1.525976707
+CS	ALPIJA	5513	24	20.41497961	0.995646653	-14.93758494
+CS	BLASCO	5513	310	304.6639073	0.947397061	-1.721320219
+CS	MEMELI	5513	270	264.4233268	0.955015418	-2.065434517
+CS	SYZYRE	5513	238	232.0614166	0.96081988	-2.495203124
+CS	APORYU	5513	116	110.6373899	0.980954108	-4.622939778
+CS	CRYPCH	5513	50	45.28124765	0.991111917	-9.437504704
+CS	CASTCH	5513	20	17.90361008	0.996553601	-10.48194962
+CL	AIDICA	5513	1702	1702.894336	0.765100671	0.052546153
+CL	CRYPCO	5513	924	922.4039632	0.875022674	-0.172731251
+CL	CALASA	5513	584	581.5285894	0.903682206	-0.423186741
+CL	MACHCI	5513	385	381.7192613	0.94449483	-0.852139931
+CL	ORMOGL	5513	304	299.5637993	0.95447125	-1.459276538
+CL	SYZYAC	5513	390	385.6946913	0.94141121	-1.103925307
+CL	ALPIJA	5513	24	21.20593489	0.995646653	-11.64193795
+CL	BLASCO	5513	310	306.2015836	0.947397061	-1.225295601
+CL	MEMELI	5513	270	265.9883129	0.955015418	-1.485810034
+CL	SYZYRE	5513	238	233.6176867	0.96081988	-1.841308094
+CL	APORYU	5513	116	112.0276896	0.980954108	-3.424405474
+CL	CRYPCH	5513	50	46.55975431	0.991111917	-6.880491373
+CL	CASTCH	5513	20	18.5658183	0.996553601	-7.170908524
+CW	AIDICA	5513	1702	1698.828567	0.765100671	-0.186335674
+CW	CRYPCO	5513	924	918.1854678	0.875022674	-0.629278377
+CW	CALASA	5513	584	577.6286564	0.903682206	-1.090983493
+CW	MACHCI	5513	385	377.0421794	0.94449483	-2.066966389
+CW	ORMOGL	5513	304	295.8421657	0.95447125	-2.68349813
+CW	SYZYAC	5513	390	381.6372294	0.94141121	-2.144300162
+CW	ALPIJA	5513	24	19.94430689	0.995646653	-16.89872128
+CW	BLASCO	5513	310	302.3597464	0.947397061	-2.46459793
+CW	MEMELI	5513	270	262.1609613	0.955015418	-2.903347671
+CW	SYZYRE	5513	238	229.8862167	0.96081988	-3.409152631
+CW	APORYU	5513	116	109.2895926	0.980954108	-5.784833956
+CW	CRYPCH	5513	50	44.49907169	0.991111917	-11.00185663
+CW	CASTCH	5513	20	17.51418676	0.996553601	-12.4290662
+CI	AIDICA	5513	1702	1698.800907	0.765100671	-0.187960816
+CI	CRYPCO	5513	924	918.2133809	0.875022674	-0.626257483
+CI	CALASA	5513	584	577.6335768	0.903682206	-1.090140954
+CI	MACHCI	5513	385	377.0637568	0.94449483	-2.061361877
+CI	ORMOGL	5513	304	295.8499023	0.95447125	-2.680953202
+CI	SYZYAC	5513	390	381.6490687	0.94141121	-2.141264443
+CI	ALPIJA	5513	24	19.94419796	0.995646653	-16.89917515
+CI	BLASCO	5513	310	302.3654675	0.947397061	-2.462752427
+CI	MEMELI	5513	270	262.164108	0.955015418	-2.902182218
+CI	SYZYRE	5513	238	229.8911657	0.96081988	-3.407073223
+CI	APORYU	5513	116	109.2923201	0.980954108	-5.782482651
+CI	CRYPCH	5513	50	44.50032368	0.991111917	-10.99935264
+CI	CASTCH	5513	20	17.51544239	0.996553601	-12.42278807
+CT	AIDICA	5513	1702	1698.793403	0.765100671	-0.188401683
+CT	CRYPCO	5513	924	918.2189167	0.875022674	-0.625658367
+CT	CALASA	5513	584	577.6372416	0.903682206	-1.089513428
+CT	MACHCI	5513	385	377.0837196	0.94449483	-2.056176734
+CT	ORMOGL	5513	304	295.8573507	0.95447125	-2.678503052
+CT	SYZYAC	5513	390	381.6563133	0.94141121	-2.139406842
+CT	ALPIJA	5513	24	19.94362284	0.995646653	-16.90157151
+CT	BLASCO	5513	310	302.3703009	0.947397061	-2.461193263
+CT	MEMELI	5513	270	262.1685028	0.955015418	-2.900554503
+CT	SYZYRE	5513	238	229.8957868	0.96081988	-3.405131579
+CT	APORYU	5513	116	109.2956288	0.980954108	-5.779630337
+CT	CRYPCH	5513	50	44.50085298	0.991111917	-10.99829405
+CT	CASTCH	5513	20	17.51591541	0.996553601	-12.42042294
+”；
+
+
+06_random_effect_boundary_flags.csv：
+“
+model	group	variance	near_boundary
+C0	mark	0.091770585	FALSE
+C0	sp_mark	0.587210875	FALSE
+C0	period_f	0.00149724	FALSE
+C0	sp_period	0.743784567	FALSE
+CS	mark	0.022510287	FALSE
+CS	sp_mark	0.228322034	FALSE
+CS	period_f	0.031874909	FALSE
+CS	sp_period	0.363869499	FALSE
+CL	mark	0.001307786	FALSE
+CL	sp_mark	0.090168326	FALSE
+CL	period_f	0.035990951	FALSE
+CL	sp_period	0.370728943	FALSE
+CW	mark	0.021291174	FALSE
+CW	sp_mark	0.229432126	FALSE
+CW	period_f	3.18E-08	TRUE
+CW	sp_period	0.358908997	FALSE
+CI	mark	0.021346326	FALSE
+CI	sp_mark	0.229307725	FALSE
+CI	period_f	2.13E-08	TRUE
+CI	sp_period	0.359232406	FALSE
+CT	mark	0.021342929	FALSE
+CT	sp_mark	0.229203368	FALSE
+CT	period_f	2.51E-08	TRUE
+CT	sp_period	0.359711058	FALSE
+”；
+
+
+07_DHARMa_tests.csv：
+“
+model	test	p_value	error
+CS	uniformity	0.895276924	
+CS	dispersion	0.506666667	
+CS	zero_inflation	0.84	
+CS	time_autocorrelation_grouped_by_interval	0.099080919	
+CL	uniformity	0.684076514	
+CL	dispersion	0.96	
+CL	zero_inflation	0.653333333	
+CL	time_autocorrelation_grouped_by_interval	0.143375922	
+CW	uniformity	0.99310509	
+CW	dispersion	0.373333333	
+CW	zero_inflation	0.56	
+CW	time_autocorrelation_grouped_by_interval	0.30717386	
+”；
+
+
+
+
+
+
+
+
+

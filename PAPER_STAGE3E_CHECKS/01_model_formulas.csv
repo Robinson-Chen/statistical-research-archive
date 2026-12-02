@@ -1,0 +1,7 @@
+﻿model,converged,formula
+C0,TRUE,first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period)
+CS,TRUE,first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_short
+CL,TRUE,first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_long
+CW,TRUE,first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_short + W30_bg
+CI,TRUE,first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_short + W30_bg + ordinary_interaction
+CT,TRUE,first_record_count ~ species * (season_sin + season_cos) + log_interval_relative + year_trend + offset(log_area_m2) + (1 | mark) + (1 | sp_mark) + (1 | period_f) + (1 | sp_period) + L_short + W30_bg + ordinary_interaction + timing_delta
