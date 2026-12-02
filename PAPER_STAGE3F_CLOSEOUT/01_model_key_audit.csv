@@ -1,0 +1,7 @@
+﻿model,usable,n_model,key_bijection,same_order,response_agrees,AIC,note
+C0,TRUE,71669,TRUE,TRUE,TRUE,29391.3437569899,period_f matches original interval labels
+CS,TRUE,71669,TRUE,TRUE,TRUE,28953.3698471303,period_f matches original interval labels
+CL,TRUE,71669,TRUE,TRUE,TRUE,28602.9586558705,period_f matches original interval labels
+CW,TRUE,71669,TRUE,TRUE,TRUE,28932.218583627,period_f matches original interval labels
+CI,TRUE,71669,TRUE,TRUE,TRUE,28934.1776636129,period_f matches original interval labels
+CT,TRUE,71669,TRUE,TRUE,TRUE,28936.1254769288,period_f matches original interval labels
