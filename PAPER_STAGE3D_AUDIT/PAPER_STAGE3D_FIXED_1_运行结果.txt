@@ -1,0 +1,359 @@
+“## 第三阶段 stage 3D 检验 ##########
+
+rm(list = ls())
+setwd("B:/423/数据/8_数据处理/13个物种模拟数据/")
+
+options(stringsAsFactors=FALSE)
+DATA_DIR <- "B:/423/数据/8_数据处理/"
+MASTER_SEED <- 20261130L
+REPLICATE <- 1L
+SCENARIO <- "match_density"
+USE_SPECIES_PERIOD_RE <- TRUE
+RUN_TRUTH_AUDIT <- TRUE
+RUN_DHARMA <- FALSE
+N_SIM <- 150L
+RUN_DIR <- file.path(DATA_DIR,paste0("SIMULATED_13species_V2_",MASTER_SEED),sprintf("rep_%03d",REPLICATE),SCENARIO)
+STAGE3_DIR <- file.path(RUN_DIR,if(USE_SPECIES_PERIOD_RE) "PAPER_STAGE3C_FIXED" else "PAPER_STAGE3C_FIXED_simpleRE")
+OUT_DIR <- file.path(RUN_DIR,"PAPER_STAGE3D_AUDIT")
+need <- function(ok,msg) if(!isTRUE(ok)) stop(msg,call.=FALSE)
+need(requireNamespace("data.table",quietly=TRUE),"请先安装 data.table。")
+read_csv <- function(name) as.data.frame(data.table::fread(file.path(STAGE3_DIR,name),encoding="UTF-8",showProgress=FALSE))
+write_csv <- function(x,name) data.table::fwrite(as.data.frame(x),file.path(OUT_DIR,name),bom=TRUE,na="")
+required <- c("02_model_comparison.csv","03_coefficients.csv","04_random_effect_variances.csv","05_rolling_validation.csv","07_interval_validation.csv","MODEL_FITS.rds")
+need(all(file.exists(file.path(STAGE3_DIR,required))),"Stage3C输出文件不齐全，请先核对STAGE3_DIR和RUN_ROLLING=TRUE。")
+dir.create(OUT_DIR,recursive=TRUE,showWarnings=FALSE)
+comparison <- read_csv("02_model_comparison.csv")
+rolling <- read_csv("05_rolling_validation.csv")
+by_interval <- read_csv("07_interval_validation.csv")
+need(all(c("model","converged","AIC") %in% names(comparison)),"模型比较表字段不符。")
+need(all(c("model","test_from","test_to","prediction_ok","mean_nb_logloss","bias_percent") %in% names(rolling)),"滚动验证表字段不符。")
+need(all(c("model","test_from","test_to","interval","rows","mean_nb_logloss") %in% names(by_interval)),"逐区间验证表字段不符。")
+cat("全样本收敛情况与AIC:\n")
+print(comparison[,c("model","converged","AIC","delta_AIC")],row.names=FALSE)
+cat("逐时间块验证与预测失败:\n")
+print(rolling[,c("test_from","test_to","model","converged","prediction_ok","mean_nb_logloss","bias_percent","message")],row.names=FALSE)
+write_csv(rolling,"01_rolling_results_with_errors.csv")
+pairs <- list(c("CS","C0"),c("CL","CS"),c("CW","CS"),c("CI","CW"),c("CT","CI"),c("CT","CL"),c("CW","CL"))
+valid <- by_interval[!is.na(by_interval$mean_nb_logloss) & is.finite(by_interval$mean_nb_logloss),,drop=FALSE]
+keys <- c("test_from","test_to","interval")
+paired <- list()
+for(i in seq_along(pairs)){
+  target <- pairs[[i]][1L]; baseline <- pairs[[i]][2L]
+  a <- valid[valid$model==target,c(keys,"rows","mean_nb_logloss"),drop=FALSE]
+  b <- valid[valid$model==baseline,c(keys,"rows","mean_nb_logloss"),drop=FALSE]
+  names(a)[4:5] <- c("n_target","loss_target")
+  names(b)[4:5] <- c("n_baseline","loss_baseline")
+  z <- merge(a,b,by=keys,all=FALSE,sort=TRUE)
+  if(!nrow(z)) next
+  need(all(z$n_target==z$n_baseline),paste("比较样本的行数不同:",target,baseline))
+  z$target <- target; z$baseline <- baseline; z$rows <- z$n_target
+  z$delta_loss <- z$loss_target-z$loss_baseline
+  paired[[length(paired)+1L]] <- z[c("target","baseline",keys,"rows","loss_target","loss_baseline","delta_loss")]
+}
+need(length(paired)>0L,"没有可比较的有效时间验证结果。")
+pair_rows <- do.call(rbind,paired)
+write_csv(pair_rows,"02_paired_interval_logloss.csv")
+pair_fold <- aggregate(cbind(weighted_loss_diff=delta_loss*rows,rows=rows)~target+baseline+test_from+test_to,data=pair_rows,FUN=sum)
+pair_fold$mean_delta_loss <- pair_fold$weighted_loss_diff/pair_fold$rows
+write_csv(pair_fold,"03_paired_fold_logloss.csv")
+pair_total <- aggregate(cbind(weighted_loss_diff=delta_loss*rows,rows=rows)~target+baseline,data=pair_rows,FUN=sum)
+pair_total$mean_delta_loss <- pair_total$weighted_loss_diff/pair_total$rows
+pair_total$n_intervals <- as.integer(aggregate(interval~target+baseline,data=pair_rows,FUN=length)$interval)
+write_csv(pair_total,"04_paired_pooled_logloss.csv")
+cat("配对时间块对数损失差（负值代表target更好）:\n")
+print(pair_fold[,c("target","baseline","test_from","test_to","mean_delta_loss")],row.names=FALSE)
+fits <- readRDS(file.path(STAGE3_DIR,"MODEL_FITS.rds"))
+need(all(c("C0","CS","CL","CW","CI","CT") %in% names(fits)),"MODEL_FITS.rds未包含六个模型。")
+vc_rows <- list(); zero_rows <- list()
+model_input_path <- file.path(RUN_DIR,"PAPER_STAGE2","04_station_recruit_common.csv")
+need(file.exists(model_input_path),"缺少Stage2共同样本。")
+model_input <- as.data.frame(data.table::fread(model_input_path,encoding="UTF-8",showProgress=FALSE))
+for(m in names(fits)){
+  f <- fits[[m]]$model
+  if(is.null(f)) next
+  vc <- glmmTMB::VarCorr(f)$cond
+  vc_rows[[length(vc_rows)+1L]] <- data.frame(model=m,group=names(vc),variance=vapply(vc,function(x) as.numeric(x[1,1]),numeric(1)))
+  mu <- as.numeric(stats::fitted(f))
+  size <- as.numeric(stats::sigma(f))[1L]
+  if(length(mu)==nrow(model_input) && is.finite(size) && size>0){
+    p0 <- stats::dnbinom(0,size=size,mu=pmax(mu,1e-12))
+    zero_rows[[length(zero_rows)+1L]] <- data.frame(model=m,observed_zero_fraction=mean(model_input$first_record_count==0),fitted_mean_zero_probability=mean(p0),fitted_nb_size=size)
+  }
+}
+if(length(vc_rows)) write_csv(do.call(rbind,vc_rows),"05_random_effect_variances.csv")
+if(length(zero_rows)) write_csv(do.call(rbind,zero_rows),"06_fitted_versus_observed_zeros.csv")
+if(RUN_TRUTH_AUDIT){
+  truth_path <- file.path(RUN_DIR,"SIMULATION_TRUTH.rds")
+  if(file.exists(truth_path)){
+    tr <- readRDS(truth_path)
+    sp <- as.character(tr$base$parameters$species)
+    pars <- tr$scenario$species
+    truth_table <- data.frame(species=sp,scenario=tr$scenario$name,TRUE_lag_kernel=tr$scenario$kernel,TRUE_seed_drives=tr$scenario$seed_drives,TRUE_emergence_water=pars$emerge_water,TRUE_death_water=pars$death_water,TRUE_conspecific_density=pars$con,reference_target=tr$base$parameters$reference_target,reference_expected=tr$base$parameters$reference_expected)
+    write_csv(truth_table,"TRUTH_ONLY_07_generator_checks.csv")
+    if(nrow(tr$individuals)){
+      z <- tr$individuals
+      z$species <- sp[z$sindex]
+      z$latent_new <- !z$initial
+      z$unseen_new <- z$latent_new & !z$ever_detected
+      truth_counts <- aggregate(cbind(latent_new,unseen_new)~species,data=z,FUN=sum)
+      write_csv(truth_counts,"TRUTH_ONLY_08_unobserved_emergence.csv")
+    }
+    rm(tr)
+  } else warning("未发现SIMULATION_TRUTH.rds：跳过真值核对。",call.=FALSE)
+}
+if(RUN_DHARMA){
+  need(requireNamespace("DHARMa",quietly=TRUE),"请先执行 install.packages('DHARMa')。")
+  diag_rows <- list()
+  for(m in c("CS","CL","CW","CT")){
+    f <- fits[[m]]$model
+    set.seed(20261201L)
+    sim <- tryCatch(DHARMa::simulateResiduals(fittedModel=f,n=N_SIM,plot=FALSE),error=function(e)e)
+    if(inherits(sim,"error")){
+      diag_rows[[m]] <- data.frame(model=m,test="error",p_value=NA_real_,message=conditionMessage(sim))
+      next
+    }
+    tests <- list(uniformity=DHARMa::testUniformity(sim),dispersion=DHARMa::testDispersion(sim),zero_inflation=DHARMa::testZeroInflation(sim))
+    diag_rows[[m]] <- do.call(rbind,lapply(names(tests),function(x) data.frame(model=m,test=x,p_value=as.numeric(tests[[x]]$p.value),message="")))
+    grDevices::png(file.path(OUT_DIR,paste0("09_DHARMa_",m,".png")),width=1200,height=900,res=140)
+    plot(sim)
+    grDevices::dev.off()
+  }
+  write_csv(do.call(rbind,diag_rows),"09_DHARMa_tests.csv")
+}
+message("Stage3D核查完成：",normalizePath(OUT_DIR,winslash="/",mustWork=TRUE))
+message("注意：TRUTH_ONLY文件只能用于验证生成机制，禁止进入普通模型的解释变量。")
+
+”；
+现在，我运行了以上R代码，并得到以下结果：
+
+01_rolling_results_with_errors.csv
+“
+model	test_from	test_to	converged	prediction_ok	n_train_intervals	n_test_intervals	new_time_variance	message	rows	observed_total	predicted_total	MAE	RMSE	mean_nb_logloss	bias_percent
+C0	2019	2020	TRUE	TRUE	22	4	0.65705938		7748	772	655.3471745	0.138717282	0.368559097	0.256342447	-15.11046963
+CS	2019	2020	TRUE	TRUE	22	4	0.329784537		7748	772	729.8357892	0.132750484	0.353399868	0.240711031	-5.461685341
+CL	2019	2020	TRUE	TRUE	22	4	0.325164021		7748	772	1014.602867	0.15456007	0.416283848	0.246965694	31.42524183
+CW	2019	2020	TRUE	TRUE	22	4	0.278546921		7748	772	622.2343671	0.123496482	0.341150352	0.240031983	-19.39969338
+CI	2019	2020	TRUE	TRUE	22	4	0.276722305		7748	772	657.3159822	0.124477263	0.344309772	0.240477319	-14.85544272
+CT	2019	2020	TRUE	TRUE	22	4	0.274867679		7748	772	669.3394876	0.125157948	0.34611509	0.240693982	-13.29799384
+C0	2022	2023	TRUE	TRUE	29	4	0.678199824		7748	666	686.133543	0.136783019	0.349504876	0.237520812	3.023054507
+CS	2022	2023	TRUE	TRUE	29	4	0.338186676		7748	666	669.6442408	0.126230826	0.334784052	0.221434484	0.547183304
+CL	2022	2023	TRUE	TRUE	29	4	0.356980545		7748	666	718.0070616	0.127635585	0.342143175	0.225512363	7.808868106
+CW	2022	2023	TRUE	TRUE	29	4	0.296846772		7748	666	695.8971743	0.126929768	0.329394228	0.219231084	4.489065208
+CI	2022	2023	TRUE	TRUE	29	4	0.298332301		7748	666	706.1052265	0.127168606	0.329925829	0.219172386	6.021805782
+CT	2022	2023	TRUE	TRUE	29	4	0.299065853		7748	666	704.3016835	0.127113434	0.329865987	0.219212825	5.751003522
+C0	2024	2025	FALSE	FALSE	33	4		优化器、Hessian或固定效应检查失败 | Model convergence problem; non-positive-definite Hessian matrix. See vignette('troubleshooting')	7748	764					
+CS	2024	2025	TRUE	TRUE	33	4	0.373467421		7748	764	529.5459129	0.137368162	0.361999559	0.273204049	-30.68770773
+CL	2024	2025	TRUE	TRUE	33	4	0.402380161		7748	764	559.4719122	0.134436977	0.348934957	0.267597268	-26.77069212
+CW	2024	2025	TRUE	TRUE	33	4	0.339542746		7748	764	591.5347936	0.140679663	0.357891479	0.26916019	-22.57397989
+CI	2024	2025	TRUE	TRUE	33	4	0.340605024		7748	764	594.8620649	0.140681569	0.357354889	0.26912972	-22.13847318
+CT	2024	2025	TRUE	TRUE	33	4	0.342178246		7748	764	598.698384	0.140770568	0.356743157	0.269085962	-21.63633717
+”；
+
+02_paired_interval_logloss.csv
+“
+target	baseline	test_from	test_to	interval	rows	loss_target	loss_baseline	delta_loss
+CS	C0	2019	2020	38	1937	0.227152567	0.23050726	-0.003354693
+CS	C0	2019	2020	39	1937	0.272127522	0.318568672	-0.046441151
+CS	C0	2019	2020	40	1937	0.204003093	0.219546775	-0.015543682
+CS	C0	2019	2020	41	1937	0.259560944	0.256747083	0.002813861
+CS	C0	2022	2023	45	1937	0.183155475	0.186660461	-0.003504986
+CS	C0	2022	2023	46	1937	0.163710107	0.177053003	-0.013342896
+CS	C0	2022	2023	47	1937	0.176232001	0.180296146	-0.004064145
+CS	C0	2022	2023	48	1937	0.362640354	0.406073637	-0.043433283
+CL	CS	2019	2020	38	1937	0.227503393	0.227152567	0.000350826
+CL	CS	2019	2020	39	1937	0.266855874	0.272127522	-0.005271648
+CL	CS	2019	2020	40	1937	0.205003887	0.204003093	0.001000795
+CL	CS	2019	2020	41	1937	0.288499623	0.259560944	0.02893868
+CL	CS	2022	2023	45	1937	0.186044452	0.183155475	0.002888976
+CL	CS	2022	2023	46	1937	0.166498771	0.163710107	0.002788664
+CL	CS	2022	2023	47	1937	0.182638536	0.176232001	0.006406535
+CL	CS	2022	2023	48	1937	0.366867695	0.362640354	0.004227341
+CL	CS	2024	2025	49	1937	0.20126919	0.207589941	-0.006320751
+CL	CS	2024	2025	50	1937	0.332126767	0.335518433	-0.003391666
+CL	CS	2024	2025	51	1937	0.174792109	0.17835047	-0.003558361
+CL	CS	2024	2025	52	1937	0.362201008	0.371357351	-0.009156343
+CW	CS	2019	2020	38	1937	0.22730178	0.227152567	0.000149214
+CW	CS	2019	2020	39	1937	0.266776515	0.272127522	-0.005351007
+CW	CS	2019	2020	40	1937	0.208074155	0.204003093	0.004071063
+CW	CS	2019	2020	41	1937	0.25797548	0.259560944	-0.001585463
+CW	CS	2022	2023	45	1937	0.182524195	0.183155475	-0.00063128
+CW	CS	2022	2023	46	1937	0.167204181	0.163710107	0.003494074
+CW	CS	2022	2023	47	1937	0.174048054	0.176232001	-0.002183947
+CW	CS	2022	2023	48	1937	0.353147905	0.362640354	-0.009492449
+CW	CS	2024	2025	49	1937	0.206996545	0.207589941	-0.000593396
+CW	CS	2024	2025	50	1937	0.327447015	0.335518433	-0.008071418
+CW	CS	2024	2025	51	1937	0.178605634	0.17835047	0.000255164
+CW	CS	2024	2025	52	1937	0.363591564	0.371357351	-0.007765787
+CI	CW	2019	2020	38	1937	0.227887904	0.22730178	0.000586123
+CI	CW	2019	2020	39	1937	0.266150155	0.266776515	-0.00062636
+CI	CW	2019	2020	40	1937	0.206827492	0.208074155	-0.001246663
+CI	CW	2019	2020	41	1937	0.261043727	0.25797548	0.003068247
+CI	CW	2022	2023	45	1937	0.182774945	0.182524195	0.00025075
+CI	CW	2022	2023	46	1937	0.16704173	0.167204181	-0.000162451
+CI	CW	2022	2023	47	1937	0.174794426	0.174048054	0.000746372
+CI	CW	2022	2023	48	1937	0.352078443	0.353147905	-0.001069462
+CI	CW	2024	2025	49	1937	0.207195902	0.206996545	0.000199357
+CI	CW	2024	2025	50	1937	0.327445698	0.327447015	-1.32E-06
+CI	CW	2024	2025	51	1937	0.178982473	0.178605634	0.000376839
+CI	CW	2024	2025	52	1937	0.362894807	0.363591564	-0.000696757
+CT	CI	2019	2020	38	1937	0.227753744	0.227887904	-0.00013416
+CT	CI	2019	2020	39	1937	0.265902494	0.266150155	-0.000247661
+CT	CI	2019	2020	40	1937	0.206799913	0.206827492	-2.76E-05
+CT	CI	2019	2020	41	1937	0.262319777	0.261043727	0.00127605
+CT	CI	2022	2023	45	1937	0.18262336	0.182774945	-0.000151585
+CT	CI	2022	2023	46	1937	0.167011718	0.16704173	-3.00E-05
+CT	CI	2022	2023	47	1937	0.174784201	0.174794426	-1.02E-05
+CT	CI	2022	2023	48	1937	0.35243202	0.352078443	0.000353577
+CT	CI	2024	2025	49	1937	0.207411547	0.207195902	0.000215645
+CT	CI	2024	2025	50	1937	0.327491586	0.327445698	4.59E-05
+CT	CI	2024	2025	51	1937	0.179189282	0.178982473	0.000206809
+CT	CI	2024	2025	52	1937	0.362251435	0.362894807	-0.000643372
+CT	CL	2019	2020	38	1937	0.227753744	0.227503393	0.000250351
+CT	CL	2019	2020	39	1937	0.265902494	0.266855874	-0.00095338
+CT	CL	2019	2020	40	1937	0.206799913	0.205003887	0.001796025
+CT	CL	2019	2020	41	1937	0.262319777	0.288499623	-0.026179846
+CT	CL	2022	2023	45	1937	0.18262336	0.186044452	-0.003421092
+CT	CL	2022	2023	46	1937	0.167011718	0.166498771	0.000512947
+CT	CL	2022	2023	47	1937	0.174784201	0.182638536	-0.007854334
+CT	CL	2022	2023	48	1937	0.35243202	0.366867695	-0.014435676
+CT	CL	2024	2025	49	1937	0.207411547	0.20126919	0.006142357
+CT	CL	2024	2025	50	1937	0.327491586	0.332126767	-0.004635181
+CT	CL	2024	2025	51	1937	0.179189282	0.174792109	0.004397173
+CT	CL	2024	2025	52	1937	0.362251435	0.362201008	5.04E-05
+CW	CL	2019	2020	38	1937	0.22730178	0.227503393	-0.000201613
+CW	CL	2019	2020	39	1937	0.266776515	0.266855874	-7.94E-05
+CW	CL	2019	2020	40	1937	0.208074155	0.205003887	0.003070268
+CW	CL	2019	2020	41	1937	0.25797548	0.288499623	-0.030524143
+CW	CL	2022	2023	45	1937	0.182524195	0.186044452	-0.003520256
+CW	CL	2022	2023	46	1937	0.167204181	0.166498771	0.00070541
+CW	CL	2022	2023	47	1937	0.174048054	0.182638536	-0.008590482
+CW	CL	2022	2023	48	1937	0.353147905	0.366867695	-0.01371979
+CW	CL	2024	2025	49	1937	0.206996545	0.20126919	0.005727355
+CW	CL	2024	2025	50	1937	0.327447015	0.332126767	-0.004679752
+CW	CL	2024	2025	51	1937	0.178605634	0.174792109	0.003813525
+CW	CL	2024	2025	52	1937	0.363591564	0.362201008	0.001390556
+”；
+
+03_paired_fold_logloss.csv
+“
+target	baseline	test_from	test_to	weighted_loss_diff	rows	mean_delta_loss
+CS	C0	2019	2020	-121.1122134	7748	-0.015631416
+CT	CI	2019	2020	1.678700197	7748	0.000216662
+CT	CL	2019	2020	-48.593229	7748	-0.006271713
+CW	CL	2019	2020	-53.72239801	7748	-0.006933712
+CL	CS	2019	2020	48.46113025	7748	0.006254663
+CW	CS	2019	2020	-5.261267763	7748	-0.000679048
+CI	CW	2019	2020	3.450468818	7748	0.000445337
+CS	C0	2022	2023	-124.636865	7748	-0.016086327
+CT	CI	2022	2023	0.31331894	7748	4.04E-05
+CT	CL	2022	2023	-48.80882593	7748	-0.006299539
+CW	CL	2022	2023	-48.66735388	7748	-0.00628128
+CL	CS	2022	2023	31.59540862	7748	0.004077879
+CW	CS	2022	2023	-17.07194526	7748	-0.0022034
+CI	CW	2022	2023	-0.454790993	7748	-5.87E-05
+CT	CI	2024	2025	-0.339033461	7748	-4.38E-05
+CT	CL	2024	2025	11.5344007	7748	0.001488694
+CW	CL	2024	2025	12.10951224	7748	0.001562921
+CL	CS	2024	2025	-43.44133308	7748	-0.00560678
+CW	CS	2024	2025	-31.33182084	7748	-0.004043859
+CI	CW	2024	2025	-0.236078078	7748	-3.05E-05
+”；
+
+04_paired_pooled_logloss.csv
+“
+target	baseline	weighted_loss_diff	rows	mean_delta_loss	n_intervals
+CS	C0	-245.7490785	15496	-0.015858872	8
+CT	CI	1.652985677	23244	7.11E-05	12
+CT	CL	-85.86765423	23244	-0.003694186	12
+CW	CL	-90.28023965	23244	-0.003884023	12
+CL	CS	36.6152058	23244	0.001575254	12
+CW	CS	-53.66503386	23244	-0.002308769	12
+CI	CW	2.759599747	23244	0.000118723	12
+”；
+
+
+05_random_effect_variances.csv
+“
+model	group	variance
+C0	mark	0.091770585
+C0	sp_mark	0.587210875
+C0	period_f	0.00149724
+C0	sp_period	0.743784567
+CS	mark	0.022510287
+CS	sp_mark	0.228322034
+CS	period_f	0.031874909
+CS	sp_period	0.363869499
+CL	mark	0.001307786
+CL	sp_mark	0.090168326
+CL	period_f	0.035990951
+CL	sp_period	0.370728943
+CW	mark	0.021291174
+CW	sp_mark	0.229432126
+CW	period_f	3.18E-08
+CW	sp_period	0.358908997
+CI	mark	0.021346326
+CI	sp_mark	0.229307725
+CI	period_f	2.13E-08
+CI	sp_period	0.359232406
+CT	mark	0.021342929
+CT	sp_mark	0.229203368
+CT	period_f	2.51E-08
+CT	sp_period	0.359711058
+”；
+
+
+06_fitted_versus_observed_zeros.csv
+“
+model	observed_zero_fraction	fitted_mean_zero_probability	fitted_nb_size
+C0	0.939360114	0.939255663	119.5874943
+CS	0.939360114	0.939557155	22.10352884
+CL	0.939360114	0.93964077	16.59025166
+CW	0.939360114	0.939891307	21.84632127
+CI	0.939360114	0.939889933	21.88725972
+CT	0.939360114	0.939888797	21.9334242
+”；
+
+TRUTH_ONLY_07_generator_checks.csv
+“
+species	scenario	TRUE_lag_kernel	TRUE_seed_drives	TRUE_emergence_water	TRUE_death_water	TRUE_conspecific_density	reference_target	reference_expected
+AIDICA	match_density	short	TRUE	0.906846534	-0.220018471	0.35121783	1985	1985
+CRYPCO	match_density	short	TRUE	0.975611772	-0.28558952	0.310891312	1286	1286
+CALASA	match_density	short	TRUE	0.685774013	-0.274553342	0.41048004	726	726
+MACHCI	match_density	short	TRUE	0.842507171	-0.27326761	0.412400601	467	467
+ORMOGL	match_density	short	TRUE	0.739978312	-0.213123074	0.317670636	466	466
+SYZYAC	match_density	short	TRUE	0.702534906	-0.227928528	0.380827786	452	452
+ALPIJA	match_density	short	TRUE	0.808013916	-0.175397641	0.444768744	399	38.79857001
+BLASCO	match_density	short	TRUE	0.76069919	-0.254550114	0.42320785	400	400
+MEMELI	match_density	short	TRUE	0.783115853	-0.19919821	0.411578311	322	322
+SYZYRE	match_density	short	TRUE	0.893548508	-0.325673798	0.277180983	292	292
+APORYU	match_density	short	TRUE	0.683042958	-0.24754283	0.422751097	123	123
+CRYPCH	match_density	short	TRUE	0.814313549	-0.23045998	0.398364241	73	73
+CASTCH	match_density	short	TRUE	0.721627771	-0.281859371	0.355452543	51	51
+”；
+
+TRUTH_ONLY_08_unobserved_emergence.csv
+“
+species	latent_new	unseen_new
+AIDICA	2368	195
+ALPIJA	35	4
+APORYU	172	14
+BLASCO	451	31
+CALASA	820	77
+CASTCH	50	7
+CRYPCH	104	13
+CRYPCO	1517	196
+MACHCI	566	51
+MEMELI	414	25
+ORMOGL	582	59
+SYZYAC	549	51
+SYZYRE	322	21
+”；
+
+
+
+
+
+
+
+
+
